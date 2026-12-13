@@ -31,56 +31,52 @@ keywords = [
 ]
 urls = {Homepage = "https://github.com/panasee/PyOmnix", Repository = "https://github.com/panasee/PyOmnix.git"}
 dependencies = [
-    "pillow",
     "numpy",
     "pandas",
-    "requests",
-    "beautifulsoup4",
+    "scipy",
     "matplotlib",
-    "waitress",
+    "pillow",
     "plotly>=6.4.0",
     "kaleido>=1.2.0",
-    "jupyter",
     "anywidget",
     "dash",
+    "waitress",
     "rich",
-    "prefect>=3.2.9",
-    "langchain>=1.2.0",
-    "langgraph>=1.0.0",
-    "langchain-deepseek",
-    "langchain-huggingface",
-    "langchain-openai",
-    "langchain-anthropic",
-    "langchain-google-genai",
-    "langchain-google-vertexai",
-    "langchain-google-community",
-    "langchain-community",
-    "pydantic>=2.10.6",
-    "pydantic-settings>=2.0.0",
-    "questionary",
-    "fsspec>=2024.0.0",
-    "google-api-python-client",
-    "google-auth-httplib2",
-    "google-auth-oauthlib",
-    "pydata_google_auth",
-    "langgraph-checkpoint-postgres>=2.0.0",
-    "langgraph-checkpoint-sqlite>=3.0.0",
-    "psycopg[binary,pool]>=3.1.0",
 ]
 
 [project.optional-dependencies]
+ai = [
+    "pydantic>=2.12.0",
+    "pydantic-settings>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "pydantic-ai-slim[openai,anthropic,google,mcp]>=2.0.0",
+]
+mcp = [
+    "mcp>=2.0.0",
+]
 gui = [
     "PyQt6>=6.7.0",
     "PyQt6-WebEngine>=6.7.0",
 ]
-web = [
-    "reflex>=0.6.0",
+gdrive = [
+    "fsspec>=2024.0.0",
+    "google-api-python-client",
+    "google-auth",
+    "google-auth-httplib2",
+    "google-auth-oauthlib",
+    "pydata_google_auth",
+]
+notebook = [
+    "ipython",
+    "jupyter",
+]
+all = [
+    "pyomnix[ai,mcp,gui,gdrive,notebook]",
 ]
 dev = [
+    "pytest>=8.0.0",
     "ruff>=0.10.0",
     "mypy>=1.15.0",
-    "black>=25.1.0",
-    "isort>=6.0.1",
     "pre-commit>=4.2.0",
 ]
 
@@ -92,15 +88,23 @@ exclude = ["tests*", "docs*", "examples*", "*.tests", "*.tests.*"]
 [project.scripts]
 gui_pan_color = "pyomnix.data_process:DataManipulator.gui_pan_color"
 gui_easy_data = "pyomnix.data_process.easy_gui:gui_easy_data"
+pyomnix-mcp = "pyomnix.mcp.server:main"
+pyomnix-data = "pyomnix.mcp.cli:main"
+pyomnix-skill = "pyomnix.skills.installer:main"
 
 [tool.setuptools]
 include-package-data = true
 
 [tool.setuptools.package-data]
-pyomnix = ["pltconfig/pan-colors.json", "agents/sql/*.sql", "skills/*.md"]
+pyomnix = ["pltconfig/pan-colors.json", "skills/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.ruff.lint]
 select = ["E", "F", "B", "I", "N", "UP", "PL", "RUF"]
 ignore = []
