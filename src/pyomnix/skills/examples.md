@@ -1,178 +1,141 @@
 # PyOmnix Usage Examples
 
-Concrete examples for common workflows.
+Practical recipes for scientific workflows, downstream `pyflexlab` AI integration, and MCP composition.
 
 ---
 
-## Example 1: Simple Chat Agent with Persistence
+## Example 1: Building a `pyflexlab` Hardware-Guarded Agent on PyOmnix
 
 ```python
-import asyncio
-from langchain_core.messages import HumanMessage
-
-from pyomnix.agents.graphs import GraphSession, build_chat_graph
-from pyomnix.agents.models_settings import ModelConfig
-from pyomnix.agents.storage import get_checkpointer
-
-async def main():
-    config = ModelConfig()
-    models = config.setup_model_factory("deepseek")
-    model = models["deepseek"].with_config(llm_model="deepseek-chat", llm_temperature=0.7)
-
-    workflow = build_chat_graph(model)
-    async with get_checkpointer() as checkpointer:
-        graph = workflow.compile(checkpointer=checkpointer)
-        session = GraphSession(
-            graph,
-            thread_id="chat-001",
-            config_dict={"configurable": {"max_history_messages": 10}},
-        )
-        result = await session.ainvoke({
-            "messages": [HumanMessage(content="What is PyOmnix?")],
-        })
-        print(result["messages"][-1].content)
-
-asyncio.run(main())
-```
-
----
-
-## Example 2: Tool Agent with Tavily Search
-
-```python
-import asyncio
-from langchain_core.messages import HumanMessage
-
-from pyomnix.agents.graphs import GraphSession, build_tool_agent_graph
-from pyomnix.agents.models_settings import ModelConfig
-from pyomnix.agents.tools import tavily_search, read_file, get_current_time
-
-async def main():
-    config = ModelConfig()
-    models = config.setup_model_factory("deepseek")
-    model = models["deepseek"].with_config(llm_model="deepseek-chat")
-
-    tools = [tavily_search, read_file, get_current_time]
-    workflow = build_tool_agent_graph(model, tools=tools)
-    graph = workflow.compile()
-
-    session = GraphSession(graph, thread_id="tool-agent-1")
-    # Invoke with a query that requires search
-    result = await session.ainvoke({
-        "messages": [HumanMessage(content="Search for latest Python 3.12 release notes")],
-    })
-    print(result["messages"][-1].content)
-
-asyncio.run(main())
-```
-
----
-
-## Example 3: DataManipulator Load and Plot
-
-```python
-from pyomnix import DataManipulator
-
-dm = DataManipulator(1, plot_params=(2, 2))
-dm.load_dfs(loc=0, data_in="data/sweep.csv")
-dfs = dm.get_datas(loc=0)
-
-# Static matplotlib (if configured)
-# dm.plot(...)
-
-# Or Plotly live
-dm.live_plot_init(loc=0)
-# In a loop: dm.live_plot_update(loc=0, idx=i)
-```
-
----
-
-## Example 4: DataSplitter for Field Sweeps
-
-```python
-import pandas as pd
-from pyomnix.data_process.data_splitter import DataSplitter
-
-df = pd.read_csv("field_sweep.csv")
-splitter = DataSplitter()
-segments = splitter.detect_sweep_segments(df, field_col="B", min_points=10)
-split_dfs = splitter.split_dataframe_by_segments(df, segments)
-
-for i, seg_df in enumerate(split_dfs):
-    direction = segments[i].direction  # "up" or "down"
-    print(f"Segment {i}: {direction}, {len(seg_df)} points")
-```
-
----
-
-## Example 5: Custom Model Provider (e.g. SiliconFlow)
-
-```python
-# In api_config.json, add:
-# "siliconflow": {"api_key": "...", "base_url": "https://api.siliconflow.cn/...", "provider_kwargs": {}}
-
-from pyomnix.agents.models_settings import ModelConfig
-
-config = ModelConfig()
-models = config.setup_model_factory("siliconflow-deepseek")
-model = models["siliconflow-deepseek"].with_config(llm_model="deepseek-chat")
-```
-
----
-
-## Example 6: Export Conversation to File or Drive
-
-```python
-from pathlib import Path
-from pyomnix.agents.storage import DriveManager
-
-# Local export
-await session.export_history(Path("./exports"))
-
-# Google Drive export
-drive = DriveManager()
-await drive.initialize()
-metadata = await session.export_history(drive, filename="chat_backup.json")
-print(metadata["web_link"])
-```
-
----
-
-## Example 7: Self-Correction Graph with Human Review
-
-```python
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
-from langchain_core.messages import HumanMessage
-
-from pyomnix.agents.graphs import build_self_correction_graph
-
-workflow = build_self_correction_graph(model)
-compiled = workflow.compile(checkpointer=InMemorySaver())
-config = {"configurable": {"thread_id": "critic-1"}}
-
-# First run - pauses at human_review
-result = compiled.invoke({"messages": [HumanMessage(content="Write a haiku")]}, config=config)
-
-# Resume with decision
-result = compiled.invoke(Command(resume="continue"), config=config)  # or "end"
-```
-
----
-
-## Example 8: Logging with File Rotation
-
-```python
-import logging
-from pyomnix import setup_logger
-
-logger = setup_logger(
-    name="my_app",
-    log_level=logging.DEBUG,
-    log_file="log/app.log",
-    rotation="size",
-    max_size=10 * 1024 * 1024,  # 10 MB
-    backup_count=5,
+from pyomnix.ai import (
+    AISession,
+    AuditLogger,
+    SqliteSessionStore,
+    cli_approver,
+    create_agent,
+    create_fallback_model,
+    default_usage_limits,
+    guarded_tool,
+    pyomnix_function_toolset,
 )
-logger.info("Application started")
+
+@guarded_tool(risk="hardware", bounds={"target_t": (-9.0, 9.0)})
+def set_magnetic_field(target_t: float) -> str:
+    """Ramp superconducting magnet to target_t (Tesla)."""
+    # call real pyflexlab magnet driver here
+    return f"Field set to {target_t} T"
+
+model = create_fallback_model(["vision", "deepseek:deepseek-chat"])
+agent = create_agent(
+    model,
+    instructions="Supervise cryogenic transport scans safely.",
+    tools=[set_magnetic_field],
+    toolsets=[pyomnix_function_toolset(root_dir="./lab_data")],
+    allow_approval=True,
+)
+
+session = AISession(
+    agent,
+    session_id="cooldown_2026_12_13",
+    store=SqliteSessionStore("./lab_ai_sessions.db"),
+    audit=AuditLogger(app_name="pyflexlab"),
+    usage_limits=default_usage_limits(request_limit=20, tool_calls_limit=15),
+    approver=cli_approver,
+)
+
+res = session.run_sync("Inspect 'hall_4K.csv' and ramp B to 2.0 T if the sweep looks clean.")
+print(res.output)
+print("Session tokens:", session.total_usage)
+```
+
+---
+
+## Example 2: Composing a Downstream MCP Server (`pyflexlab` + PyOmnix Tools)
+
+```python
+from pyomnix.mcp import (
+    configure_stdio_logging,
+    create_base_mcp_server,
+    json_safe,
+    register_pyomnix_tools,
+)
+
+configure_stdio_logging()
+server = create_base_mcp_server("pyflexlab", instructions="Lab hardware & analysis MCP")
+register_pyomnix_tools(server, root_dir="./lab_data")
+
+@server.tool()
+def get_cryostat_status() -> dict:
+    """Read current sample stage temperature and magnet field."""
+    return json_safe({"temperature_k": 4.2, "field_t": 0.0})
+
+if __name__ == "__main__":
+    server.run(transport="stdio")
+```
+
+---
+
+## Example 3: Subagent Delegation (`agent_as_tool`)
+
+```python
+from pyomnix.ai import agent_as_tool, create_agent
+
+plot_specialist = create_agent(
+    "vision",
+    instructions="You review scientific plots and return concise diagnostic feedback.",
+)
+delegate_plot_review = agent_as_tool(
+    plot_specialist,
+    name="consult_plot_specialist",
+    description="Ask the specialist subagent to evaluate a plot or experimental issue.",
+)
+
+coordinator = create_agent(
+    "reasoning",
+    instructions="Coordinate experiment diagnostics and delegate visual checks when needed.",
+    tools=[delegate_plot_review],
+)
+```
+
+---
+
+## Example 4: In-Memory Matplotlib Figure Review (`review_plot`)
+
+```python
+import matplotlib.pyplot as plt
+from pyomnix.ai import review_plot_sync
+
+fig, ax = plt.subplots()
+ax.plot(B, Rxy, label="4.2 K")
+ax.set_xlabel("B (T)")
+ax.set_ylabel("R_xy (Ohm)")
+ax.legend()
+
+review = review_plot_sync("vision", fig, context="Hall sweep at 4.2 K")
+print(review.quality_score, review.is_publication_ready, review.physical_observations)
+```
+
+---
+
+## Example 5: Batch Literature Extraction with Bounded Concurrency
+
+```python
+import asyncio
+from pathlib import Path
+from pyomnix.ai import extract_literature_note, run_batch
+
+async def main():
+    pdfs = sorted(Path("./papers").glob("*.pdf"))
+    results = await run_batch(
+        pdfs,
+        lambda p: extract_literature_note("anthropic:claude-sonnet-4-5", file_path=p),
+        max_concurrency=3,
+    )
+    for res in results:
+        if res.ok and res.output is not None:
+            print(res.item.name, "->", res.output.title, res.output.tags)
+        else:
+            print(res.item.name, "FAILED:", res.error)
+
+asyncio.run(main())
 ```
