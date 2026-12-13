@@ -108,6 +108,9 @@ def guarded_tool(
         tool_name = name or fn.__name__
         sig = inspect.signature(fn)
         bounds_dict = dict(bounds) if bounds else {}
+        unknown = bounds_dict.keys() - sig.parameters.keys()
+        if unknown:
+            raise ValueError(f"Unknown bounds parameter(s) for {tool_name}: {sorted(unknown)}")
         metadata: dict[str, Any] = {
             "risk": risk,
             "dry_run": dry_run,
@@ -257,6 +260,7 @@ def default_usage_limits(
 def _to_deferred_results(
     requests: Sequence[ApprovalRequest],
     decisions: Mapping[str, ApprovalDecision | bool],
+    audit_overrides: dict[str, dict[str, Any]] | None,
 ) -> Any:
     from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
 
@@ -273,6 +277,8 @@ def _to_deferred_results(
             )
         elif raw.approved:
             approvals[req.tool_call_id] = ToolApproved(override_args=raw.override_args)
+            if audit_overrides is not None and raw.override_args is not None:
+                audit_overrides[req.tool_call_id] = raw.override_args
         else:
             approvals[req.tool_call_id] = ToolDenied(
                 message=raw.reason or "Tool call denied by approver."
@@ -280,7 +286,21 @@ def _to_deferred_results(
     return DeferredToolResults(approvals=approvals)
 
 
-def _requests_from_deferred(deferred: Any) -> list[ApprovalRequest]:
+def _requests_from_deferred(agent: Agent[Any, Any], deferred: Any) -> list[ApprovalRequest]:
+    from pydantic_ai import FunctionToolset
+
+    # Native approval pauses carry per-call metadata separately from Tool.metadata.
+    tool_metadata: dict[str, dict[str, Any]] = {}
+
+    def collect(toolset: AbstractToolset[Any]) -> None:
+        if isinstance(toolset, FunctionToolset):
+            for name, tool in toolset.tools.items():
+                if tool.metadata:
+                    tool_metadata[name] = tool.metadata
+
+    for toolset in agent.toolsets:
+        toolset.apply(collect)
+
     metadata_map = getattr(deferred, "metadata", {}) or {}
     requests: list[ApprovalRequest] = []
     for call in getattr(deferred, "approvals", ()):
@@ -290,7 +310,10 @@ def _requests_from_deferred(deferred: Any) -> list[ApprovalRequest]:
                 tool_call_id=call.tool_call_id,
                 tool_name=call.tool_name,
                 args=args_dict,
-                metadata=dict(metadata_map.get(call.tool_call_id, {})),
+                metadata={
+                    **tool_metadata.get(call.tool_name, {}),
+                    **metadata_map.get(call.tool_call_id, {}),
+                },
             )
         )
     return requests
@@ -305,6 +328,7 @@ async def run_with_approval(
     deps: Any = None,
     usage_limits: UsageLimits | None = None,
     max_rounds: int = 5,
+    _audit_overrides: dict[str, dict[str, Any]] | None = None,
     **run_kwargs: Any,
 ) -> Any:
     """Execute ``agent.run`` and transparently handle ``DeferredToolRequests`` approval pauses."""
@@ -328,12 +352,12 @@ async def run_with_approval(
             raise RuntimeError(
                 f"Exceeded max_rounds={max_rounds} waiting for tool approvals."
             )
-        requests = _requests_from_deferred(result.output)
+        requests = _requests_from_deferred(agent, result.output)
         raw_decisions = approver(requests)
         decisions = (
             await raw_decisions if inspect.isawaitable(raw_decisions) else raw_decisions
         )
-        deferred_results = _to_deferred_results(requests, decisions)
+        deferred_results = _to_deferred_results(requests, decisions, _audit_overrides)
         result = await agent.run(
             message_history=result.all_messages(),
             deferred_tool_results=deferred_results,
@@ -354,6 +378,7 @@ def run_with_approval_sync(
     deps: Any = None,
     usage_limits: UsageLimits | None = None,
     max_rounds: int = 5,
+    _audit_overrides: dict[str, dict[str, Any]] | None = None,
     **run_kwargs: Any,
 ) -> Any:
     """Synchronous variant of ``run_with_approval`` for blocking CLI/instrument scripts."""
@@ -377,9 +402,9 @@ def run_with_approval_sync(
             raise RuntimeError(
                 f"Exceeded max_rounds={max_rounds} waiting for tool approvals."
             )
-        requests = _requests_from_deferred(result.output)
+        requests = _requests_from_deferred(agent, result.output)
         decisions = approver(requests)
-        deferred_results = _to_deferred_results(requests, decisions)
+        deferred_results = _to_deferred_results(requests, decisions, _audit_overrides)
         result = agent.run_sync(
             message_history=result.all_messages(),
             deferred_tool_results=deferred_results,

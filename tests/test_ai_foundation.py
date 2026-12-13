@@ -73,6 +73,18 @@ class TestFoundationWithoutExternalAI:
         with pytest.raises(ValueError, match="unknown profile"):
             settings.resolve_model_spec("nonexistent_role")
 
+    def test_cloud_credentials_without_project(self, tmp_path: Path, monkeypatch):
+        for key in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION"):
+            monkeypatch.delenv(key, raising=False)
+        cfg = tmp_path / "api_config.json"
+        cfg.write_text(
+            '{"google_cloud":{"credentials_path":"service.json","location":"us-central1"}}',
+            encoding="utf-8",
+        )
+        cloud = AISettings.load(config_path=cfg, use_dotenv=False).google_cloud
+        assert cloud.credentials_path == "service.json"
+        assert cloud.location == "us-central1"
+
     def test_validate_numeric_bounds(self):
         validate_numeric_bounds({"target_t": 5.0, "rate": 0.1}, {"target_t": (-9.0, 9.0)})
         with pytest.raises(ValueError, match="exceeds maximum"):
@@ -159,6 +171,15 @@ class TestAIFoundationWithPydanticAI:
         result = agent.run_sync("ping")
         assert result.output == "backup succeeded"
 
+    def test_guarded_tool_rejects_unknown_bound(self):
+        from pyomnix.ai import guarded_tool
+
+        def set_value(x: float) -> float:
+            return x
+
+        with pytest.raises(ValueError, match="target"):
+            guarded_tool(set_value, risk="hardware", bounds={"target": (0, 1)})
+
     def test_guarded_tool_bounds_dry_run_and_approval_override(self):
         from pydantic_ai.models.test import TestModel
 
@@ -204,6 +225,8 @@ class TestAIFoundationWithPydanticAI:
         )
         assert len(seen_requests) == 1
         assert seen_requests[0].tool_name == "set_magnetic_field"
+        assert seen_requests[0].metadata["risk"] == "hardware"
+        assert seen_requests[0].metadata["bounds"] == {"target_t": [-9.0, 9.0]}
         assert executed_fields == [3.5]
         assert "3.5" in str(res.output)
 
@@ -241,6 +264,31 @@ class TestAIFoundationWithPydanticAI:
         assert executed_fields == [3.5]
         assert audit.summary()["runs"] == 1
         assert audit.summary()["tool_calls"] >= 1
+        # TestModel schedules tools only on the first turn of a history.
+        async_session = AISession(agent, session_id="lab-02", audit=audit, approver=approve_clamped)
+        asyncio.run(async_session.run("Set field asynchronously"))
+        assert executed_fields == [3.5, 3.5]
+        assert len(audit.records) == 2
+        for record in audit.records:
+            call = record.tool_calls[0]
+            assert call["args"] == {"target_t": 3.5}
+            assert call["requested_args"] == {"target_t": 0.0}
+
+    def test_json_session_ids_round_trip_without_aliasing(self, tmp_path: Path):
+        from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+        from pyomnix.ai import JsonSessionStore
+
+        store = JsonSessionStore(tmp_path)
+        ids = ["lab/1", "lab_1", "lab:1", "~6c61622f31"]
+        for sid in ids:
+            store.save(sid, [ModelRequest(parts=[UserPromptPart(sid)])])
+        assert (tmp_path / "lab_1.json").is_file()
+        assert store.list_sessions() == sorted(ids)
+        store.delete("lab:1")
+        assert store.load("lab:1") == []
+        for sid in set(ids) - {"lab:1"}:
+            assert store.load(sid)[0].parts[0].content == sid
 
     def test_session_persistence_json_sqlite_stream_and_compaction(self, tmp_path: Path):
         from pydantic_ai.models.test import TestModel
@@ -302,6 +350,37 @@ class TestAIFoundationWithPydanticAI:
         compacted = compact_message_history(msgs, max_messages=2)
         first_parts = [getattr(p, "part_kind", "") for p in getattr(compacted[0], "parts", ())]
         assert "tool-return" not in first_parts
+
+    def test_delegation_respects_exhausted_parent_budget(self):
+        from pydantic_ai import UsageLimits
+        from pydantic_ai.exceptions import UsageLimitExceeded
+        from pydantic_ai.models.function import FunctionModel
+        from pydantic_ai.models.test import TestModel
+
+        from pyomnix.ai import agent_as_tool, create_agent
+
+        def unexpected_request(messages, info):
+            pytest.fail("Subagent called after the parent consumed its request budget")
+
+        child = create_agent(FunctionModel(unexpected_request))
+        delegate = agent_as_tool(child, name="consult", description="Consult a specialist")
+        parent = create_agent(TestModel(call_tools=["consult"]), tools=[delegate])
+        with pytest.raises(UsageLimitExceeded):
+            parent.run_sync("Ask", usage_limits=UsageLimits(request_limit=1))
+
+    def test_plateau_window_validation(self, tmp_path: Path):
+        from pyomnix.ai import pyomnix_function_toolset
+
+        (tmp_path / "events.csv").write_text(
+            "cycle_id,pulse_id,I_read,time_since_pulse_s\n1,1,1,0\n1,1,99,2\n",
+            encoding="utf-8",
+        )
+        tools = pyomnix_function_toolset(root_dir=tmp_path)
+        summarize = tools.tools["summarize_plateau_events"].function
+        with pytest.raises(ValueError, match="time_window"):
+            summarize("events.csv", time_window=[1])
+        result = summarize("events.csv", time_window=[1, 3])
+        assert result["events_preview"][0]["I_read_mean"] == 99
 
     def test_agent_as_tool_and_in_process_function_toolset_with_policy(self, tmp_path: Path):
         from pydantic_ai.models.test import TestModel

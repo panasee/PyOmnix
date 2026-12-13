@@ -121,6 +121,7 @@ def agent_as_tool(
             task,
             deps=ctx.deps if forward_deps else None,
             usage=ctx.usage if forward_usage else None,
+            usage_limits=ctx.usage_limits if forward_usage else None,
         )
         output = result.output
         if isinstance(output, BaseModel):
@@ -318,11 +319,11 @@ def pyomnix_function_toolset(
         output_path: str | None = None,
     ) -> dict[str, Any]:
         """Label optional consecutive plateaus and summarize event mean/std/count."""
-        window_tuple = (
-            (float(time_window[0]), float(time_window[1]))
-            if time_window is not None and len(time_window) == 2
-            else None
-        )
+        window_tuple = None
+        if time_window is not None:
+            if len(time_window) != 2:
+                raise ValueError("time_window must contain exactly two numbers [start, end].")
+            window_tuple = (float(time_window[0]), float(time_window[1]))
         return sci_tools.summarize_plateau_events(
             file_path,
             value_col=value_col,

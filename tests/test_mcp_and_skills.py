@@ -79,6 +79,21 @@ class TestScientificMCPTools:
         for seg in res["segments"]:
             assert Path(seg["saved_path"]).is_file()
 
+    def test_split_filename_stays_in_output_directory(self, tmp_path: Path):
+        root = tmp_path / "data"
+        root.mkdir()
+        _make_sweep_csv(root / "sweep.csv")
+        with pytest.raises(ValueError, match="outside allowed root"):
+            detect_sweeps(
+                "sweep.csv",
+                field_col="B",
+                root_dir=root,
+                split_output_dir="splits",
+                param_col="T",
+                param_label="../../T",
+            )
+        assert not list(tmp_path.glob("*.csv"))
+
     def test_select_acquired_scan(self, tmp_path: Path):
         df = pd.DataFrame(
             {
@@ -183,6 +198,15 @@ class TestScientificMCPTools:
             )
             assert out_png.is_file()
             assert res["size_bytes"] > 1000
+
+    def test_plot_without_extension_returns_saved_png(self, tmp_path: Path):
+        _make_sweep_csv(tmp_path / "sweep.csv")
+        result = render_scientific_plot(
+            "sweep.csv", root_dir=tmp_path, output_path="plot", x_col="B", y_cols=["Rxx"]
+        )
+        saved = tmp_path / "plot.png"
+        assert Path(result["output_path"]) == saved
+        assert result["size_bytes"] == saved.stat().st_size > 0
 
     def test_list_palettes(self):
         pals = list_palettes(category="期刊", count=4)

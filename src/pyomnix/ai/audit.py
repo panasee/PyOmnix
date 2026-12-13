@@ -118,6 +118,7 @@ class AuditLogger:
         prompt: Any = "",
         output: Any = "",
         messages: Sequence[Any] = (),
+        approved_overrides: Mapping[str, dict[str, Any]] | None = None,
         usage: Any = None,
         duration_ms: float = 0.0,
         status: Literal["ok", "approval_required", "error"] = "ok",
@@ -130,6 +131,12 @@ class AuditLogger:
             if isinstance(usage, Mapping)
             else (extract_usage_dict(usage) if usage is not None else {})
         )
+        tool_calls = extract_tool_calls(messages)
+        if approved_overrides:
+            for call in tool_calls:
+                if call["tool_call_id"] in approved_overrides:
+                    call["requested_args"] = call["args"]
+                    call["args"] = approved_overrides[call["tool_call_id"]]
         entry = RunAuditRecord(
             app_name=self.app_name,
             session_id=session_id,
@@ -138,7 +145,7 @@ class AuditLogger:
             duration_ms=round(float(duration_ms), 2),
             prompt_preview=_truncate_preview(prompt),
             output_preview=_truncate_preview(output),
-            tool_calls=extract_tool_calls(messages),
+            tool_calls=tool_calls,
             usage=usage_dict,
             error=error,
             metadata=dict(metadata) if metadata else {},

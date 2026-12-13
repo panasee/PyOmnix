@@ -7,6 +7,7 @@ or single-file SQLite via stdlib ``sqlite3``).
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 import uuid
@@ -75,10 +76,16 @@ class JsonSessionStore:
         self.directory.mkdir(parents=True, exist_ok=True)
 
     def _path_for(self, session_id: str) -> Path:
-        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in session_id)
-        if not safe:
+        if not session_id:
             raise ValueError("session_id must not be empty.")
-        return self.directory / f"{safe}.json"
+        # The old filename alphabet excludes "~", so encoded IDs cannot alias legacy names.
+        safe = session_id
+        if not all(c.isalnum() or c in "-_." for c in session_id):
+            safe = "~" + session_id.encode("utf-8").hex()
+        path = self.directory / f"{safe}.json"
+        if path.exists() and path.name not in os.listdir(self.directory):
+            raise ValueError(f"Session ID conflicts with an existing filename: {session_id!r}")
+        return path
 
     def load(self, session_id: str) -> list[Any]:
         path = self._path_for(session_id)
@@ -97,7 +104,10 @@ class JsonSessionStore:
             path.unlink()
 
     def list_sessions(self) -> list[str]:
-        return sorted(p.stem for p in self.directory.glob("*.json"))
+        return sorted(
+            bytes.fromhex(p.stem[1:]).decode("utf-8") if p.stem.startswith("~") else p.stem
+            for p in self.directory.glob("*.json")
+        )
 
 
 class SqliteSessionStore:
@@ -280,6 +290,7 @@ class AISession:
         usage_source: Any,
         duration_ms: float,
         metadata: Mapping[str, Any] | None,
+        approved_overrides: Mapping[str, dict[str, Any]] | None = None,
     ) -> None:
         self._history = list(all_messages)
         self.store.save(self.session_id, self._history)
@@ -295,6 +306,7 @@ class AISession:
                 prompt=prompt,
                 output=output,
                 messages=new_messages,
+                approved_overrides=approved_overrides,
                 usage=usage_dict,
                 duration_ms=duration_ms,
                 status=status,
@@ -317,6 +329,7 @@ class AISession:
         payload = build_user_prompt(prompt, files=files, images=images, figures=figures)
         history = self._prepared_history()
         effective_approver = approver if approver is not None else self.approver
+        overrides: dict[str, dict[str, Any]] = {}
         started = time.perf_counter()
 
         try:
@@ -325,6 +338,7 @@ class AISession:
                     self.agent,
                     payload,
                     approver=effective_approver,
+                    _audit_overrides=overrides,
                     message_history=history,
                     deps=deps,
                     usage_limits=self.usage_limits,
@@ -359,6 +373,7 @@ class AISession:
         self._commit_run(
             all_messages=all_msgs,
             new_messages=turn_msgs,
+            approved_overrides=overrides,
             prompt=prompt,
             output=result.output,
             usage_source=result,
@@ -383,6 +398,7 @@ class AISession:
         payload = build_user_prompt(prompt, files=files, images=images, figures=figures)
         history = self._prepared_history()
         effective_approver = approver if approver is not None else self.approver
+        overrides: dict[str, dict[str, Any]] = {}
         started = time.perf_counter()
 
         try:
@@ -391,6 +407,7 @@ class AISession:
                     self.agent,
                     payload,
                     approver=effective_approver,
+                    _audit_overrides=overrides,
                     message_history=history,
                     deps=deps,
                     usage_limits=self.usage_limits,
@@ -425,6 +442,7 @@ class AISession:
         self._commit_run(
             all_messages=all_msgs,
             new_messages=turn_msgs,
+            approved_overrides=overrides,
             prompt=prompt,
             output=result.output,
             usage_source=result,

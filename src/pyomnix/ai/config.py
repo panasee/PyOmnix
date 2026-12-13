@@ -269,10 +269,12 @@ class AISettings(BaseModel):
                     key_lower = str(raw_key).strip().lower()
                     if key_lower in _NON_LLM_CONFIG_KEYS or not isinstance(raw_val, dict):
                         continue
-                    if not any(k in raw_val for k in ("api_key", "base_url", "project")):
+                    canonical = canonicalize_provider_name(key_lower)
+                    if canonical != "google_cloud" and not any(
+                        k in raw_val for k in ("api_key", "base_url", "project")
+                    ):
                         continue
                     endpoint = _endpoint_from_json_entry(raw_val)
-                    canonical = canonicalize_provider_name(key_lower)
                     if canonical in BUILTIN_PROVIDERS:
                         prev = file_endpoints.get(canonical)
                         file_endpoints[canonical] = (

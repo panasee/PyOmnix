@@ -172,7 +172,7 @@ def detect_sweeps(
                 param_label=param_label or param_col,
                 param_value=param_value,
             )
-            out_file = output_dir / fname
+            out_file = _resolve_path(output_dir / fname, root_dir=output_dir, must_exist=False)
             seg_df.to_csv(out_file, index=False)
             saved_path = str(out_file)
 
@@ -577,6 +577,8 @@ def render_scientific_plot(
     from matplotlib.figure import Figure
 
     src_path = _resolve_path(file_path, root_dir=root_dir, must_exist=True)
+    if not Path(output_path).suffix:
+        output_path = f"{output_path}.png"
     out_path = _resolve_path(output_path, root_dir=root_dir, must_exist=False)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
