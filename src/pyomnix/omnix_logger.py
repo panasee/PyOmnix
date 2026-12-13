@@ -13,6 +13,7 @@ all handlers are properly closed and resources are released.
 """
 
 import logging
+import os
 import sys
 import traceback
 from typing import NoReturn
@@ -92,6 +93,18 @@ class OmnixLogger(logging.Logger):
 logging.setLoggerClass(OmnixLogger)
 
 
+def _is_stdio_cli_process() -> bool:
+    """Detect PyOmnix stdio CLI/MCP processes before module-level logging emits to stdout."""
+    if not sys.argv:
+        return False
+    argv0 = sys.argv[0]
+    prog = Path(argv0).name.lower()
+    if prog in {"pyomnix-mcp", "pyomnix-mcp.exe", "pyomnix-data", "pyomnix-data.exe"}:
+        return True
+    normalized = argv0.replace("\\", "/").lower()
+    return normalized.endswith("pyomnix/mcp/__main__.py")
+
+
 def setup_logger(
     *,
     name: str = LoggerConfig.DEFAULT_NAME,
@@ -141,15 +154,22 @@ def setup_logger(
     # Create formatter
     formatter = logging.Formatter(log_format, datefmt=date_format)
 
-    # Console handler
-    console_handler = logging.StreamHandler(sys.stdout)
+    # Console handler (defaults to stdout; routes to stderr for MCP/CLI stdio safety)
+    stdio_cli = _is_stdio_cli_process()
+    default_stream = "stderr" if stdio_cli else "stdout"
+    stream_pref = os.getenv("PYOMNIX_LOG_STREAM", default_stream).strip().lower()
+    console_stream = sys.stderr if stream_pref == "stderr" else sys.stdout
+    console_handler = logging.StreamHandler(console_stream)
     console_handler.setFormatter(formatter)
     # Set console handler level (use console_level if provided, otherwise use log_level)
     console_handler.setLevel(console_level if console_level is not None else log_level)
     new_logger.addHandler(console_handler)
 
-    # File handler (if log_file is specified)
-    if log_file is not None:
+    # File handler (if log_file is specified and not disabled for headless MCP/CLI runs)
+    default_disable_file = "1" if stdio_cli else ""
+    disable_flag = os.getenv("PYOMNIX_DISABLE_FILE_LOG", default_disable_file).strip().lower()
+    disable_file_log = disable_flag in {"1", "true", "yes"}
+    if log_file is not None and not disable_file_log:
         try:
             log_file = Path(log_file)
             log_file.parent.mkdir(parents=True, exist_ok=True)
