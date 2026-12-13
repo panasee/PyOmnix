@@ -32,6 +32,32 @@ def window(monkeypatch):
     app.processEvents()
 
 
+@pytest.mark.parametrize(("choice", "sep"), [(";", ";"), ("|", "|"), (":", ":"), (r"\t", "\t"), (r"\s+", "   ")])
+def test_add_files_uses_selected_separator(window, tmp_path, monkeypatch, choice, sep):
+    path = tmp_path / "sample.csv"
+    content = f"time{sep}label\n1{sep}up,down\n".encode()
+    path.write_bytes(content)
+    assert window.import_separator.currentText() == "Auto"
+    window.import_separator.setCurrentText(choice)
+    monkeypatch.setattr(gui.QFileDialog, "getOpenFileNames", lambda *a: ([str(path)], ""))
+    window.add_files()
+    assert window.project.get_current_data(path.name).to_dict("list") == {"time": [1], "label": ["up,down"]}
+    assert path.read_bytes() == content
+
+
+@pytest.mark.parametrize("choice", ["Auto", "2+ spaces"])
+def test_wide_spaces_preserve_time_with_meridiem(window, tmp_path, monkeypatch, choice):
+    path = tmp_path / "instrument"
+    path.write_text("Time     Temp(K)     R1(Ohm)\n4:15 pm     295.4     518.177\n"
+                    "12:20 AM     2.6     201.196\n", encoding="utf-8")
+    window.import_separator.setCurrentText(choice)
+    monkeypatch.setattr(gui.QFileDialog, "getOpenFileNames", lambda *a: ([str(path)], ""))
+    window.add_files()
+    assert window.project.get_current_data(path.name).to_dict("list") == {
+        "Time": ["4:15 pm", "12:20 AM"], "Temp(K)": [295.4, 2.6], "R1(Ohm)": [518.177, 201.196],
+    }
+
+
 @pytest.mark.parametrize("sep", [",", " ", "\t"])
 def test_read_and_process_preserve_source(window, tmp_path, sep):
     source = tmp_path / "input.txt"

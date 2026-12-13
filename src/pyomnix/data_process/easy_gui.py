@@ -290,7 +290,7 @@ class PlotlyDashWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(self.view)
 
-    def load_dash(self, url: str = "http://localhost:11235") -> None:
+    def load_dash(self, url: str) -> None:
         self.view.setUrl(QtCore.QUrl(url))
 
 
@@ -401,6 +401,15 @@ class EasyDataWindow(QMainWindow):
         toolbar.addWidget(self.btn_add_files)
         toolbar.addWidget(self.btn_import)
         left_layout.addLayout(toolbar)
+        separator_form = QFormLayout()
+        self.import_separator = QComboBox()
+        self.import_separator.setEditable(True)
+        self.import_separator.addItems(["Auto", ",", ";", r"\t", "|", r"\s+", "2+ spaces"])
+        self.import_separator.setToolTip(
+            r"Choose a delimiter or type one character. Use \t for tabs or \s+ for whitespace."
+        )
+        separator_form.addRow("Text file separator:", self.import_separator)
+        left_layout.addLayout(separator_form)
 
         self.tree = QTreeWidget(left_panel)
         self.tree.setHeaderLabels(["Name", "Type", "Status", "Size"])
@@ -484,10 +493,8 @@ class EasyDataWindow(QMainWindow):
 
         # Create DataManipulator and Dash app for the figure, then load in web view
         self.dm = DataManipulator(1)
-        # Start Dash on background thread (will choose a free port starting from 11235)
-        self.dm.create_dash(self.fig, port=11235, browser_open=False)
-        # Poll until port is known, then load the URL into the web view
-        self._dash_load_attempts = 0
+        # Leave the measurement server's preferred port available.
+        self.dm.create_dash(self.fig, port=0, browser_open=False)
         self._schedule_dash_load()
 
         # Connections
@@ -526,8 +533,10 @@ class EasyDataWindow(QMainWindow):
         try:
             if getattr(self, "dm", None) is not None:
                 self.dm.stop_dash()
-        except Exception:
-            pass
+        except TimeoutError as exc:
+            self._log(str(exc), log_type="error")
+            event.ignore()
+            return
         super().closeEvent(event)
 
     # ------------------------------- UI helpers -------------------------------
@@ -620,7 +629,9 @@ class EasyDataWindow(QMainWindow):
                 if path.suffix.lower() in {".h5", ".hdf5"}:
                     self._import_hdf5(path, parent_name, parent_item)
                 else:
-                    df = self._load_text_file(path)
+                    choice = self.import_separator.currentText()
+                    separator = {r"\t": "\t", "Auto": None, "2+ spaces": " {2,}"}.get(choice, choice)
+                    df = self._load_text_file(path, separator=separator)
                     if df is not None:
                         node = self.project.add_file(path.name, df, parent_name)
                         item = QTreeWidgetItem([path.name, "File", "Original", f"{len(df):,} rows"])
@@ -858,19 +869,10 @@ class EasyDataWindow(QMainWindow):
 
     # ------------------------------- Dash utils -------------------------------
     def _schedule_dash_load(self) -> None:
-        """Poll for Dash server port and load it into the web view when ready."""
-        try:
-            port = getattr(self.dm, "_dash_port", None)
-            host = getattr(self.dm, "_dash_host", "127.0.0.1")
-            if port is not None:
-                self.plot_widget.load_dash(f"http://{host}:{port}")
-                return
-        except Exception:
-            pass
-        # Retry a few times with small delay
-        if self._dash_load_attempts < 20:
-            self._dash_load_attempts += 1
-            QtCore.QTimer.singleShot(200, self._schedule_dash_load)
+        url = self.dm.get_dash_url()
+        if url is None:
+            raise RuntimeError("EasyData Dash server has no listening address")
+        self.plot_widget.load_dash(url)
 
     # --------------------------------- Split ---------------------------------
     def split_sweeps(self) -> None:
@@ -981,9 +983,21 @@ class EasyDataWindow(QMainWindow):
     # --------------------------------- IO impl -------------------------------
     @staticmethod
     def _detect_data_structure(
-        file_path: str | Path, max_check_rows: int = 10
+        file_path: str | Path, max_check_rows: int = 10, *, separator: str | None = None
     ) -> tuple[list[str] | None, int | None, str | None]:
         """Detect the structure of the data file more precisely."""
+        if separator not in (None, r"\s+", " {2,}") and (
+            len(separator) != 1 or separator in "\r\n\0"
+        ):
+            raise ValueError(r"Use one delimiter character, \t, or \s+")
+
+        def split_line(line, delimiter):
+            if delimiter == r"\s+":
+                return line.split()
+            if delimiter == " {2,}":
+                return re.split(delimiter, line)
+            return next(csv.reader([line], delimiter=delimiter))
+
         try:
             with open(file_path, encoding="utf-8") as f:
                 lines = [f.readline().strip() for _ in range(max_check_rows)]
@@ -997,12 +1011,17 @@ class EasyDataWindow(QMainWindow):
                     continue
 
                 # Use the same separator for header and data detection.
-                if "," in line:
-                    parts = next(csv.reader([line]))
-                elif "\t" in line:
-                    parts = line.split("\t")
-                else:
-                    parts = line.split()
+                candidate = separator or ("," if "," in line else ("\t" if "\t" in line else r"\s+"))
+                if separator is None and candidate == r"\s+":
+                    # Choose wider field gaps only when a data row distinguishes
+                    # them from ordinary whitespace (e.g. the space in "4:15 pm").
+                    fields = split_line(line, " {2,}")
+                    if len(fields) > 1 and any(
+                        len(split_line(row, " {2,}")) == len(fields)
+                        and len(row.split()) > len(fields) for row in lines[i + 1:] if row
+                    ):
+                        candidate = " {2,}"
+                parts = split_line(line, candidate)
 
                 # Skip lines that look like timestamps or metadata
                 if any(
@@ -1050,7 +1069,7 @@ class EasyDataWindow(QMainWindow):
                 if valid_parts >= len(parts) * 0.7 and len(parts) > 1:
                     header_line = parts
                     header_row_idx = i
-                    separator = "," if "," in line else ("\t" if "\t" in line else r"\s+")
+                    separator = candidate
                     break
 
             if header_line is None or header_row_idx is None:
@@ -1067,8 +1086,7 @@ class EasyDataWindow(QMainWindow):
                     data_start += 1
                     continue
 
-                parts = (next(csv.reader([line])) if separator == ","
-                         else re.split(separator, line))
+                parts = split_line(line, separator)
 
                 # Check if this line looks like a header repetition
                 if len(parts) == len(clean_columns):
@@ -1104,17 +1122,19 @@ class EasyDataWindow(QMainWindow):
         except Exception as e:
             raise ValueError(f"Failed to detect data structure: {e}") from e
 
-    def _load_text_file(self, path: str | Path, if_check: bool = True) -> pd.DataFrame | None:
+    def _load_text_file(self, path: str | Path, if_check: bool = True, *,
+                        separator: str | None = None) -> pd.DataFrame | None:
         self.source_paths.add(Path(path).resolve())
         try:
             if if_check:
-                detected_columns, data_start_row, separator = self._detect_data_structure(path)
+                detected_columns, data_start_row, separator = self._detect_data_structure(path, separator=separator)
                 msg = f"Detected columns: {detected_columns}, data start row: {data_start_row}, separator: {separator}"
                 logger.info(msg)
                 self._log(msg)
                 if detected_columns and data_start_row is not None:
                     df = pd.read_csv(
-                        path, sep=separator, header=None, skiprows=data_start_row, encoding="utf-8"
+                        path, sep=separator, header=None, skiprows=data_start_row, encoding="utf-8",
+                        engine="python" if separator == " {2,}" else None,
                     )
                     if len(detected_columns) != len(df.columns):
                         raise ValueError("Header and data column counts do not match")
@@ -1126,7 +1146,7 @@ class EasyDataWindow(QMainWindow):
                     self._log(msg)
                     return None
             else:
-                df = pd.read_csv(path, sep=None, engine="python", encoding="utf-8")
+                df = pd.read_csv(path, sep=separator, engine="python", encoding="utf-8")
 
             df = df.dropna(axis=1, how="all").dropna(how="all")
             df.columns = [str(c).strip() for c in df.columns]

@@ -1,6 +1,5 @@
 from collections.abc import Iterator, Sequence
 from datetime import date, datetime
-from types import SimpleNamespace
 from typing import Any
 
 import matplotlib
@@ -339,16 +338,45 @@ def test_legacy_multiline_strings_and_clearing() -> None:
     assert len(plot.go_f.data[0].x) == 0
 
 
-def test_dash_snapshot_retains_direct_edits_and_zoom(monkeypatch: pytest.MonkeyPatch) -> None:
-    class IdleThread:
-        def __init__(self, **kwargs: Any) -> None:
-            pass
-        def start(self) -> None:
-            pass
+def test_dash_instances_keep_separate_urls_and_release_ports(monkeypatch, request):
+    import socket
+    from urllib.request import ProxyHandler, build_opener
+
+    opened = []
+    monkeypatch.setattr(module.webbrowser, "open", opened.append)
+    first, second = DataManipulator(1), DataManipulator(1)
+    request.addfinalizer(first.stop_dash)
+    request.addfinalizer(second.stop_dash)
+    one = DataManipulator.create_plotly_figure(1, 1)
+    two = DataManipulator.create_plotly_figure(1, 1)
+    one.update_layout(title="measurement-example")
+    two.update_layout(title="easydata-example")
+    first.create_dash(one, port=0)
+    port = first.get_dash_port()
+    second.create_dash(two, port=port, browser_open=True)
+    assert first.get_dash_port() != second.get_dash_port()
+    assert opened == [second.get_dash_url()]
+    opener = build_opener(ProxyHandler({}))
+
+    def layout(plot):
+        with opener.open(plot.get_dash_url() + "/_dash-layout", timeout=5) as response:
+            return response.read()
+
+    assert b"measurement-example" in layout(first)
+    assert b"easydata-example" in layout(second)
+    thread = second._dash_thread
+    released = second.get_dash_port()
+    second.stop_dash()
+    assert not thread.is_alive()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", released))
+    assert b"measurement-example" in layout(first)
+
+
+def test_dash_snapshot_retains_direct_edits_and_zoom(request: pytest.FixtureRequest) -> None:
     plot = live(["heatmap"])
-    monkeypatch.setattr(module, "threading", SimpleNamespace(Thread=IdleThread))
-    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
-    plot.create_dash(plot.go_f, refresh_interval_ms=350)
+    plot.create_dash(plot.go_f, port=0, refresh_interval_ms=350)
+    request.addfinalizer(plot.stop_dash)
     callback = next(iter(plot._dash_app.callback_map.values()))["callback"].__wrapped__
     plot.go_f.data[0].update(x=[0, 1], y=[0, 1], z=[[1, 2], [3, 4]])
     result = callback(1, {"xaxis.range[0]": .2, "xaxis.range[1]": .8})

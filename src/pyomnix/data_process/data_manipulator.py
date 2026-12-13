@@ -17,7 +17,7 @@ import os
 import re
 import sys
 import threading
-import time
+import errno
 import asyncio
 from collections.abc import Hashable, Mapping, Sequence
 from importlib import resources
@@ -126,20 +126,6 @@ class DataManipulator:
             if self._dash_port is not None
             else None
         )
-
-    @staticmethod
-    def _find_free_port(preferred: int | None = 11235) -> int:
-        if preferred is not None:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                try:
-                    s.bind(("127.0.0.1", preferred))
-                    return preferred
-                except OSError:
-                    pass
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return int(s.getsockname()[1])
 
     #####################
     # data manipulating #
@@ -1132,52 +1118,50 @@ class DataManipulator:
         #        fig.update_layout(relayout_data)
         #    return self.go_f
 
-        # Run Dash server in a separate thread
-        def run_dash():
-            logger.info("\nStarting real-time plot server...")
-            selected_port = DataManipulator._find_free_port(port)
-            self._dash_port = selected_port
-            logger.info(f"View the plot at: http://{self._dash_host}:{selected_port}")
-            self._dash_server = create_server(
-                self._dash_app.server, host=self._dash_host, port=selected_port, threads=4
-            )
-            self._dash_server.run()
+        if self._dash_thread is None:
+            # Keep the socket bound through handoff. A separate port probe races
+            # with other processes, especially with SO_REUSEADDR on Windows.
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                try:
+                    listener.bind((self._dash_host, port))
+                except OSError as exc:
+                    if not port or exc.errno != errno.EADDRINUSE:
+                        raise
+                    listener.bind((self._dash_host, 0))
+                listener.listen()
+                server = create_server(self._dash_app.server, sockets=[listener], threads=4)
+            except Exception:
+                listener.close()
+                raise
+            self._dash_server = server
+            self._dash_port = int(server.effective_port)
+            self._dash_thread = threading.Thread(target=server.run, daemon=True)
+            self._dash_thread.start()
+            logger.info("View the plot at: %s", self.get_dash_url())
 
         if browser_open:
-            url = (
-                f"http://{self._dash_host}:{self._dash_port}"
-                if self._dash_port is not None
-                else f"http://{self._dash_host}:{port}"
-            )
-            webbrowser.open(url)
-
-        if not self._dash_thread:
-            self._dash_thread = threading.Thread(target=run_dash, daemon=True)
-            self._dash_thread.start()
-            # Give the server a moment to start
-            time.sleep(1)
+            webbrowser.open(self.get_dash_url())
 
     def stop_dash(self, *, timeout: float = 2.0) -> None:
-        """Gracefully stop the background Dash/Waitress server and thread."""
-        try:
-            if self._dash_server is not None:
-                try:
-                    # Ask task dispatcher to shutdown if available
-                    dispatcher = getattr(self._dash_server, "task_dispatcher", None)
-                    if dispatcher is not None and hasattr(dispatcher, "shutdown"):
-                        dispatcher.shutdown()
-                except Exception:
-                    pass
-        finally:
-            if self._dash_thread is not None and self._dash_thread.is_alive():
-                try:
-                    self._dash_thread.join(timeout=timeout)
-                except Exception:
-                    pass
-            self._dash_thread = None
-            self._dash_server = None
-            self._dash_app = None
-            self._dash_port = None
+        """Close this instance's listener and connections on its own event loop."""
+        from waitress import wasyncore
+
+        server = self._dash_server
+        thread = self._dash_thread
+        if server is not None:
+            server.task_dispatcher.shutdown()
+            if thread is not None and thread.is_alive():
+                server.trigger.pull_trigger(lambda: wasyncore.close_all(server._map))
+                thread.join(timeout=timeout)
+                if thread.is_alive():
+                    raise TimeoutError("Dash server did not stop within the timeout")
+            else:
+                wasyncore.close_all(server._map)
+        self._dash_thread = None
+        self._dash_server = None
+        self._dash_app = None
+        self._dash_port = None
 
     def live_plot_init(
         self,
