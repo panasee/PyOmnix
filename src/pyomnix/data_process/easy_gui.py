@@ -841,14 +841,15 @@ class EasyDataWindow(QMainWindow):
                 existing = len(fig.data)
                 needed = len(valid)
                 for _ in range(max(0, needed - existing)):
-                    # Always use WebGL scatter for performance
+                    # Use SVG Scatter for cross-GPU stability inside QWebEngineView
+                    # (Scattergl WebGL can crash Qt6WebEngineCore on some Windows GPU drivers).
                     fig.add_trace(
-                        go.Scattergl(x=[], y=[], mode="lines+markers"), row=1, col=1
+                        go.Scatter(x=[], y=[], mode="lines+markers"), row=1, col=1
                     )
                 # set names
                 for i, (_, fname, _, _) in enumerate(valid):
                     try:
-                        cast(go.Scattergl, fig.data[i]).name = fname
+                        cast(go.Scatter, fig.data[i]).name = fname
                     except Exception:
                         pass
             except Exception:
@@ -859,7 +860,7 @@ class EasyDataWindow(QMainWindow):
                 try:
                     x_vals = getattr(x_series, "to_numpy", lambda: x_series)()
                     y_vals = getattr(y_series, "to_numpy", lambda: y_series)()
-                    tr = cast(go.Scattergl, fig.data[i])
+                    tr = cast(go.Scatter, fig.data[i])
                     tr.x = x_vals
                     tr.y = y_vals
                 except Exception:
