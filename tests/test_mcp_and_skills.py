@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -45,7 +47,7 @@ def _make_sweep_csv(path: Path) -> Path:
 
 
 class TestScientificMCPTools:
-    """Verify all 9 pure-Python scientific tool functions."""
+    """Verify the single-file tools and branch comparisons."""
 
     def test_inspect_tabular_and_sandbox_root(self, tmp_path: Path):
         _make_sweep_csv(tmp_path / "sweep.csv")
@@ -131,6 +133,116 @@ class TestScientificMCPTools:
         # Rxy = 3B + 0.2B^2 -> antisymmetric part at B=2 is 6.0
         assert res["statistics"]["Rxy_antisym"]["max_field_value"] == pytest.approx(6.0, abs=1e-6)
         assert out.is_file()
+
+    def test_center_and_common_field_domain(self, tmp_path: Path):
+        src = tmp_path / "shifted.csv"
+        out = tmp_path / "even_odd.csv"
+        for center in (0, 10):
+            d = np.array([3, 2, 1, 0, -1, -2])
+            pd.DataFrame({"B": d + center, "R": d**2 + 2*d}).to_csv(src, index=False)
+            result = analyze_sweep_symmetrization(
+                str(src), "B", "R", neutral_point=center, output_path=str(out), overwrite=True
+            )
+            frame = pd.read_csv(out)
+            np.testing.assert_allclose(frame.B, np.arange(3) + center)
+            np.testing.assert_allclose(frame.R_sym, [0, 1, 4])
+            np.testing.assert_allclose(frame.R_antisym, [0, 2, 4])
+            stats = result["statistics"]["R_sym"]
+            assert stats["neutral_point_value"] == 0
+            assert stats["zero_field_value"] == (0 if center == 0 else None)
+
+        src.write_text("B,R\n-3,1\n-1,3\n2,6\n4,8\n")
+        stats = analyze_sweep_symmetrization(str(src), "B", "R", output_path=str(out), overwrite=True)
+        assert stats["statistics"]["R_sym"]["zero_field_value"] is None
+        frame = pd.read_csv(out)
+        np.testing.assert_allclose(frame.B, [2, 3])
+        np.testing.assert_allclose(frame.R_sym, [4, 4])
+        np.testing.assert_allclose(frame.R_antisym, [2, 3])
+
+    @pytest.mark.parametrize("center", [0.0, 10.0])
+    def test_mirrored_roundoff_does_not_reweight_measurements(self, tmp_path: Path, center):
+        src = tmp_path / "sweep.csv"
+        delta = np.linspace(-3, 3, 121)
+        pd.DataFrame({"B": center + delta, "R": 2 * delta}).to_csv(src, index=False)
+        result = analyze_sweep_symmetrization(str(src), "B", "R", neutral_point=center)
+        assert result["points"] == 61
+        assert result["statistics"]["R_antisym"]["mean"] == pytest.approx(3)
+
+        # A real extra point on one side must still be used for interpolation.
+        b = np.array([-2, -1.0000000001, -1, 0, 1, 2]) + center
+        pd.DataFrame({"B": b, "R": b}).to_csv(src, index=False)
+        result = analyze_sweep_symmetrization(str(src), "B", "R", neutral_point=center)
+        assert result["points"] == 4
+
+    @pytest.mark.parametrize("fields", [[1, 2], [-1, 1, -1], [-1, 2, 3]])
+    def test_ambiguous_or_unpaired_sweep(self, tmp_path: Path, fields):
+        src = tmp_path / "invalid.csv"
+        pd.DataFrame({"B": fields, "R": fields}).to_csv(src, index=False)
+        with pytest.raises(ValueError):
+            analyze_sweep_symmetrization(str(src), "B", "R")
+
+    @pytest.mark.parametrize(
+        ("fields", "segments", "error"),
+        [
+            ([-2, -0.5, 1, 2, 0.5, -1], None, "direction changes"),
+            ([-2, -0.5, 1, 2, 0.5, -1], [0, 0, 0, 0, 1, 1], "_plot_segment"),
+            ([-2, -1, 1, 2], [0, 0, 1, 1], "_plot_segment"),
+            ([-2, -1, 1, 2], [0, 0, None, 0], "_plot_segment"),
+        ],
+    )
+    def test_symmetrization_rejects_mixed_sweeps_before_export(
+        self, tmp_path, fields, segments, error
+    ):
+        frame = pd.DataFrame({"B": fields, "R": [0] * (len(fields) - 2) + [100, 100]})
+        if segments is not None:
+            frame["_plot_segment"] = segments
+        frame.to_csv(tmp_path / "mixed.csv", index=False)
+        out = tmp_path / "result.csv"
+        out.write_text("previous")
+        with pytest.raises(ValueError, match=error):
+            analyze_sweep_symmetrization(
+                "mixed.csv", "B", "R", root_dir=tmp_path, output_path="result.csv", overwrite=True
+            )
+        assert out.read_text() == "previous"
+
+    def test_output_protection(self, tmp_path: Path):
+        src = tmp_path / "raw.csv"
+        original = b"scan_id,T,B,R\n1,2,0,1\n2,3,1,2\n"
+        src.write_bytes(original)
+        out = tmp_path / "result.csv"
+        out.write_text("previous")
+        for overwrite in (True, False):
+            with pytest.raises(ValueError, match="input file"):
+                select_acquired_scan(str(src), "T", target=2, output_path=str(src), overwrite=overwrite)
+        with pytest.raises(TypeError, match="boolean"):
+            select_acquired_scan(str(src), "T", target=2, output_path=str(out), overwrite="false")
+        with pytest.raises(FileExistsError):
+            select_acquired_scan(str(src), "T", target=2, output_path=str(out))
+        assert out.read_text() == "previous"
+        select_acquired_scan(str(src), "T", target=2, output_path=str(out), overwrite=True)
+        assert len(pd.read_csv(out)) == 1
+        with pytest.raises(ValueError, match="input file"):
+            compute_branch_difference(str(src), str(src), x_col="B", y_col="R",
+                                      output_path=str(src), overwrite=True)
+        assert src.read_bytes() == original
+
+    def test_input_alias_protected_even_with_overwrite(self, tmp_path: Path):
+        src = tmp_path / "raw.csv"
+        src.write_text("B,R\n-1,1\n1,2\n")
+        alias = tmp_path / "alias.csv"
+        alias.hardlink_to(src)
+        with pytest.raises(ValueError, match="input file"):
+            analyze_sweep_symmetrization(str(src), "B", "R", output_path=str(alias), overwrite=True)
+        assert src.samefile(alias)
+
+    def test_split_preflights_all_outputs(self, tmp_path: Path):
+        src = _make_sweep_csv(tmp_path / "sweep.csv")
+        existing = tmp_path / "sweep_sweep2_down.csv"
+        existing.write_text("previous")
+        with pytest.raises(FileExistsError):
+            detect_sweeps(str(src), "B", split_output_dir=str(tmp_path))
+        assert existing.read_text() == "previous"
+        assert not (tmp_path / "sweep_sweep1_up.csv").exists()
 
     def test_plateau_events_and_branch_difference(self, tmp_path: Path):
         events_df = pd.DataFrame(
@@ -263,6 +375,45 @@ class TestScientificMCPTools:
         assert Path(result["output_path"]) == saved
         assert result["size_bytes"] == saved.stat().st_size > 0
 
+    def test_scan_to_plot_preserves_segments(self, tmp_path: Path, monkeypatch):
+        from matplotlib.axes import Axes
+
+        src = tmp_path / "scan.csv"
+        src.write_text("scan_id,T,t,B,R\n1,2,0,0,1\n1,2,1,1,2\n1,2,100,7,4\n1,2,101,8,5\n")
+        result = select_acquired_scan(
+            str(src), "T", target=2, time_col="t", max_gap=5, time_unit="s",
+            output_path="selected.csv", root_dir=tmp_path,
+        )
+        assert result["metadata"]["segments"] == 2
+        plot = Axes.plot
+        drawn = []
+
+        def record(ax, x, y, **kwargs):
+            drawn.append(list(x))
+            return plot(ax, x, y, **kwargs)
+
+        monkeypatch.setattr(Axes, "plot", record)
+        args = dict(output_path="plot.png", root_dir=tmp_path, x_col="B", y_cols="R")
+        res = render_scientific_plot("selected.csv", **args)
+        assert drawn == [[0, 1], [7, 8]]
+        assert res["points"]["R"]["segments"] == 2
+        with pytest.raises(FileExistsError):
+            render_scientific_plot("selected.csv", **args)
+        render_scientific_plot("selected.csv", **args, overwrite=True)
+
+    @pytest.mark.parametrize("kind", ["line", "scatter", "candle"])
+    def test_plot_checks_finite_pairs(self, tmp_path: Path, kind):
+        src = tmp_path / "data.csv"
+        src.write_text("B,R\n0,missing\n1,inf\n,2\n")
+        args = dict(output_path="plot.png", root_dir=tmp_path, kind=kind, x_col="B", y_cols="R")
+        with pytest.raises(ValueError, match="finite"):
+            render_scientific_plot("data.csv", **args)
+        assert not (tmp_path / "plot.png").exists()
+        src.write_text("B,R\n0,1\n1,missing\n2,4\n3,5\n")
+        points = render_scientific_plot("data.csv", **args)["points"]["R"]
+        assert (points["valid"], points["excluded"]) == (3, 1)
+        assert points["y_range"] == [1, 5]
+
     def test_list_palettes(self):
         pals = list_palettes(category="期刊", count=4)
         assert pals["discrete_count"] > 0
@@ -292,6 +443,41 @@ class TestCLIsAndSkills:
         payload2 = json.loads(capsys.readouterr().out)
         assert payload2["discrete_count"] > 0
 
+    def test_module_cli_json_in_windows_pipe(self, tmp_path: Path):
+        def run(*args):
+            return subprocess.run(
+                [sys.executable, "-m", "pyomnix.mcp.cli", *args],
+                capture_output=True, timeout=30, cwd=tmp_path,
+                env=dict(os.environ, PYTHONIOENCODING="gbk", PYOMNIX_LOG_STREAM="stdout",
+                         PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src")),
+            )
+
+        result = run("palettes", "--query", "nature", "--limit", "1", "--count", "4")
+        assert result.returncode == 0
+        payload = json.loads(result.stdout.decode("utf-8"))
+        assert payload["discrete_count"] == 1
+        assert payload["discrete"][0]["name"] == "Nature · 经典"
+        assert len(payload["discrete"][0]["colors"]) == 4
+        assert not payload["gradients"] and not payload["classic_presets"]
+        (tmp_path / "pulses.csv").write_text("cycle_id,pulse_id,I_read\n1,1,3\n")
+        for cmd, rc in [
+            (("inspect", "missing.csv"), 1),
+            (("inspect",), 2),
+            (("events", "pulses.csv", "--time-window", "1", "0"), 1),
+        ]:
+            error = run(*cmd)
+            assert not error.stdout and error.returncode == rc
+            assert json.loads(error.stderr.decode("utf-8"))["ok"] is False
+
+    def test_event_window_cli(self, tmp_path: Path, capsys):
+        (tmp_path / "pulse.csv").write_text("pulse_id,t,I_read\n1,0,10\n1,1,1\n1,2,3\n")
+        args = ["--root", str(tmp_path), "events", "pulse.csv", "--group-cols", "pulse_id",
+                "--time-col", "t", "--time-window", "1", "2", "--output", "summary.csv"]
+        assert data_cli_main(args) == 0
+        assert json.loads(capsys.readouterr().out)["events_preview"][0]["I_read_mean"] == 2
+        assert data_cli_main(args) == 1
+        assert data_cli_main([*args, "--overwrite"]) == 0
+
     def test_skill_installer_and_cli(self, tmp_path: Path, capsys):
         dest = resolve_target_dir("antigravity", base_dir=tmp_path)
         assert dest == (tmp_path / ".agents" / "skills" / "pyomnix").resolve()
@@ -302,6 +488,15 @@ class TestCLIsAndSkills:
         assert rc == 0
         assert (tmp_path / ".claude" / "skills" / "pyomnix" / "SKILL.md").is_file()
         assert "Installed" in capsys.readouterr().out
+
+    def test_codex_skill_conflict_does_not_leave_partial_install(self, tmp_path: Path):
+        dest = resolve_target_dir("codex", base_dir=tmp_path)
+        dest.mkdir(parents=True)
+        (dest / "examples.md").write_text("user example")
+        with pytest.raises(FileExistsError):
+            install_skill(dest, overwrite=False)
+        assert not (dest / "SKILL.md").exists()
+        assert (dest / "examples.md").read_text() == "user example"
 
     def test_logger_stderr_and_no_file_env(self, tmp_path: Path, monkeypatch):
         monkeypatch.setenv("PYOMNIX_LOG_STREAM", "stderr")
@@ -332,6 +527,8 @@ def test_mcp_server_registers_scientific_tools_and_resource(tmp_path: Path):
     if hasattr(server, "_tool_manager"):
         tool_names = set(server._tool_manager._tools.keys())
         expected = {
+            "inspect_dataset",
+            "compare_series",
             "inspect_tabular_file",
             "detect_sweeps",
             "select_acquired_scan",
@@ -377,3 +574,38 @@ def test_live_mcp_stdio_roundtrip_with_pydantic_ai(tmp_path: Path):
         if getattr(part, "part_kind", "") == "tool-return"
     ]
     assert any(p.tool_name == "list_palettes" for p in tool_return_parts)
+
+
+@pytest.mark.skipif(not HAS_MCP, reason="Requires the MCP SDK")
+def test_local_agent_stdio_without_model(tmp_path: Path):
+    import asyncio
+
+    from mcp import ClientSession, StdioServerParameters, stdio_client
+
+    (tmp_path / "实验.csv").write_text("B,R\n0,1\n1,2\n")
+    (tmp_path / "run2.csv").write_text("B,R\n0,5\n1,4\n")
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "pyomnix.mcp", "--root", str(tmp_path)],
+        env={"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+
+    async def check():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool("inspect_tabular_file", {"file_path": "实验.csv"})
+            assert json.loads(result.content[0].text)["rows"] == 2
+            inspection = await session.call_tool("inspect_dataset", {"file_paths": ["."]})
+            assert json.loads(inspection.content[0].text)["file_count"] == 2
+            comparison = await session.call_tool("compare_series", {
+                "file_paths": ["实验.csv", "run2.csv"], "x_col": "B", "y_col": "R",
+                "labels": ["one", "two"], "output_dir": "overlay",
+            })
+            assert len(json.loads(comparison.content[0].text)["series"]) == 2
+            assert (tmp_path / "overlay/analysis.py").is_file()
+            skill = await session.read_resource("pyomnix://skill")
+            assert "pyomnix-data" in skill.contents[0].text
+            examples = await session.read_resource("pyomnix://skill/examples.md")
+            assert "analyze_sweep_symmetrization" in examples.contents[0].text
+
+    asyncio.run(asyncio.wait_for(check(), timeout=30))

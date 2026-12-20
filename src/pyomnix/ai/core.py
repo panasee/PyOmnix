@@ -240,6 +240,7 @@ def pyomnix_function_toolset(
         split_output_dir: str | None = None,
         param_col: str | None = None,
         param_label: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Detect field-sweep segments with DataSplitter and optionally export split CSVs."""
         return sci_tools.detect_sweeps(
@@ -251,6 +252,7 @@ def pyomnix_function_toolset(
             split_output_dir=split_output_dir,
             param_col=param_col,
             param_label=param_label,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -266,6 +268,7 @@ def pyomnix_function_toolset(
         time_unit: Literal["D", "h", "m", "s", "ms", "us", "ns"] | None = None,
         delimiter: str | None = None,
         output_path: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Select a measured scan by scan_id or nearest parameter target via DataSplitter."""
         return sci_tools.select_acquired_scan(
@@ -280,6 +283,7 @@ def pyomnix_function_toolset(
             time_unit=time_unit,
             delimiter=delimiter,
             output_path=output_path,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -291,8 +295,9 @@ def pyomnix_function_toolset(
         mode: Literal["sym", "antisym", "both"] = "both",
         delimiter: str | None = None,
         output_path: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
-        """Symmetrize (Rxx) and/or antisymmetrize (Rxy) field-sweep columns."""
+        """Split one sweep into even/odd parts on the shared field range about neutral_point."""
         return sci_tools.analyze_sweep_symmetrization(
             file_path,
             field_col=field_col,
@@ -301,6 +306,7 @@ def pyomnix_function_toolset(
             mode=mode,
             delimiter=delimiter,
             output_path=output_path,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -317,6 +323,7 @@ def pyomnix_function_toolset(
         time_col: str = "time_since_pulse_s",
         delimiter: str | None = None,
         output_path: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Label optional consecutive plateaus and summarize event mean/std/count."""
         window_tuple = None
@@ -337,6 +344,7 @@ def pyomnix_function_toolset(
             time_col=time_col,
             delimiter=delimiter,
             output_path=output_path,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -349,6 +357,7 @@ def pyomnix_function_toolset(
         tolerance: float = 0.0,
         delimiter: str | None = None,
         output_path: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Compute explicit branch difference between two strictly monotonic sweeps."""
         return sci_tools.compute_branch_difference(
@@ -360,6 +369,7 @@ def pyomnix_function_toolset(
             tolerance=tolerance,
             delimiter=delimiter,
             output_path=output_path,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -383,6 +393,7 @@ def pyomnix_function_toolset(
         grid: bool = sci_tools.DEFAULT_GRID,
         delimiter: str | None = None,
         candle_bins: int = 20,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Render a publication-ready headless plot (PNG/PDF) for visual inspection."""
         return sci_tools.render_scientific_plot(
@@ -401,15 +412,18 @@ def pyomnix_function_toolset(
             grid=grid,
             delimiter=delimiter,
             candle_bins=candle_bins,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
     def list_palettes(
         category: str | None = None,
         count: int | None = None,
+        query: str | None = None,
+        limit: int | None = None,
     ) -> dict[str, Any]:
-        """List curated PyOmnix colour palettes (journal, Paul Tol, anime, classic)."""
-        return sci_tools.list_palettes(category=category, count=count)
+        """Filter palettes by name. Count selects colors, limit caps total results."""
+        return sci_tools.list_palettes(category=category, count=count, query=query, limit=limit)
 
     all_funcs: dict[str, Callable[..., Any]] = {
         "inspect_tabular_file": inspect_tabular_file,

@@ -12,11 +12,16 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
-from pyomnix.mcp.tools import PLOT_DPI
+from pyomnix.mcp.tools import DEFAULT_FIGSIZE_CM, DEFAULT_GRID, PLOT_DPI
+
+
+class _JsonParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(2, json.dumps({"ok": False, "error": f"ArgumentError: {message}"}) + "\n")
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _JsonParser(
         prog="pyomnix-data",
         description="JSON CLI for PyOmnix scientific data inspection, analysis, and plotting.",
     )
@@ -27,6 +32,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("file_path")
     p_inspect.add_argument("--delimiter", default=None)
     p_inspect.add_argument("--sample-rows", type=int, default=5)
+
+    dataset = sub.add_parser("dataset", help="Check tables or a single nonrecursive directory.")
+    comparison = sub.add_parser("compare", help="Overlay tables and save a reproducible figure.")
+    for command in (dataset, comparison):
+        command.add_argument("file_paths", nargs="+")
+        command.add_argument("--x-col", required=command is comparison)
+        command.add_argument("--y-col", required=command is comparison)
+        command.add_argument("--delimiter")
+    comparison.add_argument("--output-dir", required=True, help="New directory for this result.")
+    comparison.add_argument("--labels", nargs="+", help="One legend label per file, in order.")
+    comparison.add_argument("--xlabel")
+    comparison.add_argument("--ylabel")
+    comparison.add_argument("--palette")
 
     p_sweeps = sub.add_parser("sweeps", help="Detect and optionally split field sweeps.")
     p_sweeps.add_argument("file_path")
@@ -69,6 +87,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_events.add_argument("--group-cols", nargs="+", default=["cycle_id", "pulse_id"])
     p_events.add_argument("--metadata-cols", nargs="*", default=[])
     p_events.add_argument("--tail", type=int, default=None)
+    p_events.add_argument("--time-window", type=float, nargs=2, metavar=("START", "END"))
+    p_events.add_argument("--time-col", default="time_since_pulse_s")
     p_events.add_argument("--delimiter", default=None)
     p_events.add_argument("--output", default=None)
 
@@ -100,13 +120,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plot.add_argument("--title", default=None)
     p_plot.add_argument("--xlabel", default=None)
     p_plot.add_argument("--ylabel", default=None)
+    p_plot.add_argument(
+        "--figsize-cm", nargs=2, type=float, default=DEFAULT_FIGSIZE_CM, metavar=("W", "H")
+    )
+    p_plot.add_argument("--grid", action=argparse.BooleanOptionalAction, default=DEFAULT_GRID)
+    p_plot.add_argument("--candle-bins", type=int, default=20)
     p_plot.add_argument("--dpi", type=int, default=PLOT_DPI)
     p_plot.add_argument("--delimiter", default=None)
 
     p_pal = sub.add_parser("palettes", help="List curated PyOmnix colour palettes.")
     p_pal.add_argument("--category", default=None)
     p_pal.add_argument("--count", type=int, default=None)
+    p_pal.add_argument("--query", help="Match a palette name substring.")
+    p_pal.add_argument("--limit", type=int, help="Maximum total matching palettes.")
 
+    for cmd in (p_sweeps, p_scan, p_sym, p_events, p_diff, p_plot):
+        cmd.add_argument(
+            "--overwrite", action="store_true", help="Replace an existing output, never an input."
+        )
     return parser
 
 
@@ -122,6 +153,21 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             sample_rows=args.sample_rows,
             root_dir=root,
         )
+    if cmd == "dataset":
+        from pyomnix.mcp.dataset import inspect_dataset
+
+        return inspect_dataset(
+            args.file_paths, x_col=args.x_col, y_col=args.y_col,
+            delimiter=args.delimiter, root_dir=root,
+        )
+    if cmd == "compare":
+        from pyomnix.mcp.dataset import compare_series
+
+        return compare_series(
+            args.file_paths, x_col=args.x_col, y_col=args.y_col, output_dir=args.output_dir,
+            labels=args.labels, xlabel=args.xlabel, ylabel=args.ylabel, palette=args.palette,
+            delimiter=args.delimiter, root_dir=root,
+        )
     if cmd == "sweeps":
         return sci_tools.detect_sweeps(
             args.file_path,
@@ -130,6 +176,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             smoothing_window=args.smoothing_window,
             delimiter=args.delimiter,
             split_output_dir=args.split_output_dir,
+            overwrite=args.overwrite,
             param_col=args.param_col,
             param_label=args.param_label,
             root_dir=root,
@@ -147,6 +194,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             time_unit=args.time_unit,
             delimiter=args.delimiter,
             output_path=args.output,
+            overwrite=args.overwrite,
             root_dir=root,
         )
     if cmd == "symmetrize":
@@ -158,6 +206,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             mode=args.mode,
             delimiter=args.delimiter,
             output_path=args.output,
+            overwrite=args.overwrite,
             root_dir=root,
         )
     if cmd == "events":
@@ -170,8 +219,11 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             group_cols=args.group_cols,
             metadata_cols=args.metadata_cols,
             tail=args.tail,
+            time_window=tuple(args.time_window) if args.time_window is not None else None,
+            time_col=args.time_col,
             delimiter=args.delimiter,
             output_path=args.output,
+            overwrite=args.overwrite,
             root_dir=root,
         )
     if cmd == "branch-diff":
@@ -184,6 +236,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             tolerance=args.tolerance,
             delimiter=args.delimiter,
             output_path=args.output,
+            overwrite=args.overwrite,
             root_dir=root,
         )
     if cmd == "grid":
@@ -192,6 +245,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         return sci_tools.render_scientific_plot(
             args.file_path,
             output_path=args.output,
+            overwrite=args.overwrite,
             kind=args.kind,
             x_col=args.x_col,
             y_cols=args.y_cols,
@@ -201,20 +255,21 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             xlabel=args.xlabel,
             ylabel=args.ylabel,
             dpi=args.dpi,
+            grid=args.grid,
+            figsize_cm=args.figsize_cm,
+            candle_bins=args.candle_bins,
             delimiter=args.delimiter,
             root_dir=root,
         )
     if cmd == "palettes":
-        return sci_tools.list_palettes(category=args.category, count=args.count)
+        return sci_tools.list_palettes(
+            category=args.category, count=args.count, query=args.query, limit=args.limit
+        )
     raise ValueError(f"Unknown command: {cmd}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``pyomnix-data``."""
-    from pyomnix.mcp.base import configure_stdio_logging
-
-    configure_stdio_logging()
-
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
@@ -222,7 +277,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr)
         return 1
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    # ASCII escapes keep JSON valid UTF-8 even on Windows pipes using legacy code pages.
+    print(json.dumps(result, allow_nan=False))
     return 0
 
 

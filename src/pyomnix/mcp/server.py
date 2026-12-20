@@ -24,17 +24,20 @@ from pyomnix.mcp.base import configure_stdio_logging, create_base_mcp_server
 
 _SERVER_INSTRUCTIONS = (
     "PyOmnix scientific data & visualization MCP server. "
-    "Use these tools to inspect tabular sweep files, split sweeps, select acquired scans, "
+    "Inspect tables and datasets, overlay files, split sweeps, select acquired scans, "
     "symmetrize magnetotransport curves, summarize plateau events, compute branch differences, "
-    "inspect saved GridData archives, list curated palettes, and render headless plots."
+    "inspect saved GridData archives, list curated palettes, and render headless plots. "
+    "Read pyomnix://skill for workflows. Use new output paths by default. "
+    "Use overwrite only for intentional replacements of prior results."
 )
 
 
-def _read_packaged_skill() -> str:
-    skill_path = Path(__file__).resolve().parent.parent / "skills" / "SKILL.md"
-    if skill_path.is_file():
-        return skill_path.read_text(encoding="utf-8")
-    return "PyOmnix SKILL.md not found."
+def _read_packaged_skill(filename: str = "SKILL.md") -> str:
+    from pyomnix.skills import SKILL_FILES, get_skill_source_dir
+
+    if filename not in SKILL_FILES:
+        raise ValueError(f"Unknown PyOmnix skill resource: {filename}")
+    return (get_skill_source_dir() / filename).read_text(encoding="utf-8")
 
 
 def register_pyomnix_tools(
@@ -43,8 +46,8 @@ def register_pyomnix_tools(
     root_dir: Path | str | None = None,
     register_skill_resource: bool = True,
 ) -> Any:
-    """Register all 9 PyOmnix scientific tools (and optional skill resource) on ``server``."""
-    from pyomnix.mcp import tools as sci_tools
+    """Register PyOmnix scientific tools (and optional skill resource) on ``server``."""
+    from pyomnix.mcp import dataset, tools as sci_tools
 
     bound_root = Path(root_dir).expanduser().resolve() if root_dir is not None else None
 
@@ -63,6 +66,37 @@ def register_pyomnix_tools(
         )
 
     @server.tool()
+    def inspect_dataset(
+        file_paths: list[str],
+        x_col: str | None = None,
+        y_col: str | None = None,
+        delimiter: str | None = None,
+    ) -> dict[str, Any]:
+        """Check tables or one nonrecursive folder for missing columns, duplicates and bad rows."""
+        return dataset.inspect_dataset(
+            file_paths, x_col=x_col, y_col=y_col, delimiter=delimiter, root_dir=bound_root
+        )
+
+    @server.tool()
+    def compare_series(
+        file_paths: list[str],
+        x_col: str,
+        y_col: str,
+        output_dir: str,
+        labels: list[str] | None = None,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
+        palette: str | None = None,
+        delimiter: str | None = None,
+    ) -> dict[str, Any]:
+        """Overlay explicit files in order. Write PNG, PDF, CSV, metadata and replay to a new folder."""
+        return dataset.compare_series(
+            file_paths, x_col=x_col, y_col=y_col, output_dir=output_dir,
+            labels=labels, xlabel=xlabel, ylabel=ylabel, palette=palette,
+            delimiter=delimiter, root_dir=bound_root,
+        )
+
+    @server.tool()
     def detect_sweeps(
         file_path: str,
         field_col: str,
@@ -72,6 +106,7 @@ def register_pyomnix_tools(
         split_output_dir: str | None = None,
         param_col: str | None = None,
         param_label: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Detect field-sweep segments with DataSplitter and optionally export split CSVs."""
         return sci_tools.detect_sweeps(
@@ -83,6 +118,7 @@ def register_pyomnix_tools(
             split_output_dir=split_output_dir,
             param_col=param_col,
             param_label=param_label,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -99,6 +135,7 @@ def register_pyomnix_tools(
         time_unit: Literal["D", "h", "m", "s", "ms", "us", "ns"] | None = None,
         delimiter: str | None = None,
         output_path: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Select a measured scan by scan_id or nearest parameter target via DataSplitter."""
         return sci_tools.select_acquired_scan(
@@ -113,6 +150,7 @@ def register_pyomnix_tools(
             time_unit=time_unit,
             delimiter=delimiter,
             output_path=output_path,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -125,8 +163,9 @@ def register_pyomnix_tools(
         mode: Literal["sym", "antisym", "both"] = "both",
         delimiter: str | None = None,
         output_path: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
-        """Symmetrize (Rxx) and/or antisymmetrize (Rxy) field-sweep columns."""
+        """Split one sweep into even/odd parts on the shared field range about neutral_point."""
         return sci_tools.analyze_sweep_symmetrization(
             file_path,
             field_col=field_col,
@@ -135,6 +174,7 @@ def register_pyomnix_tools(
             mode=mode,
             delimiter=delimiter,
             output_path=output_path,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -152,6 +192,7 @@ def register_pyomnix_tools(
         time_col: str = "time_since_pulse_s",
         delimiter: str | None = None,
         output_path: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Label optional consecutive plateaus and summarize event mean/std/count."""
         window_tuple: tuple[float, float] | None = None
@@ -172,6 +213,7 @@ def register_pyomnix_tools(
             time_col=time_col,
             delimiter=delimiter,
             output_path=output_path,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -185,6 +227,7 @@ def register_pyomnix_tools(
         tolerance: float = 0.0,
         delimiter: str | None = None,
         output_path: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Compute explicit branch difference between two strictly monotonic sweeps."""
         return sci_tools.compute_branch_difference(
@@ -196,6 +239,7 @@ def register_pyomnix_tools(
             tolerance=tolerance,
             delimiter=delimiter,
             output_path=output_path,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -221,6 +265,7 @@ def register_pyomnix_tools(
         grid: bool = sci_tools.DEFAULT_GRID,
         delimiter: str | None = None,
         candle_bins: int = 20,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Render a publication-ready headless plot (PNG/PDF) for visual inspection."""
         return sci_tools.render_scientific_plot(
@@ -239,6 +284,7 @@ def register_pyomnix_tools(
             grid=grid,
             delimiter=delimiter,
             candle_bins=candle_bins,
+            overwrite=overwrite,
             root_dir=bound_root,
         )
 
@@ -246,9 +292,11 @@ def register_pyomnix_tools(
     def list_palettes(
         category: str | None = None,
         count: int | None = None,
+        query: str | None = None,
+        limit: int | None = None,
     ) -> dict[str, Any]:
-        """List curated PyOmnix colour palettes (journal, Paul Tol, anime, classic)."""
-        return sci_tools.list_palettes(category=category, count=count)
+        """Filter palettes by name. Count selects colors, limit caps total results."""
+        return sci_tools.list_palettes(category=category, count=count, query=query, limit=limit)
 
     if register_skill_resource:
 
@@ -256,6 +304,11 @@ def register_pyomnix_tools(
         def pyomnix_skill_guide() -> str:
             """Return the packaged PyOmnix agent skill guide (SKILL.md)."""
             return _read_packaged_skill()
+
+        @server.resource("pyomnix://skill/{filename}")
+        def pyomnix_skill_reference(filename: str) -> str:
+            """Read a bundled guide such as examples.md, reference.md or ai-api.md."""
+            return _read_packaged_skill(filename)
 
     return server
 

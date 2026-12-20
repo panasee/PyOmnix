@@ -1,7 +1,7 @@
 """Pure-Python scientific tool functions exposed via MCP and JSON CLI.
 
 Every function here delegates directly to PyOmnix's verified scientific modules
-(``DataSplitter``, ``GridData``, ``symmetrize``, ``events``, ``palette_presets``,
+(``DataSplitter``, ``GridData``, ``events``, ``palette_presets``,
 ``pltconfig``) and returns compact, strictly JSON-serializable dictionaries so
 external or embedded agents never need to dump raw multi-megabyte tables into
 their context windows.
@@ -9,8 +9,10 @@ their context windows.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Any, Literal
 
@@ -24,13 +26,59 @@ from pyomnix.mcp.base import json_safe as _json_safe
 from pyomnix.mcp.base import resolve_safe_path as _resolve_path
 from pyomnix.pltconfig import color_preset
 from pyomnix.pltconfig.static_style import LEGEND_FONT, PLOT_DPI, style_figure_text
-from pyomnix.utils.data import GridData, scatter_to_candle, symmetrize
+from pyomnix.utils.data import GridData, scatter_to_candle
 from pyomnix.utils.events import branch_difference, label_plateaus, summarize_events
 
 _MAX_PREVIEW_ROWS = 25
 DEFAULT_FIGSIZE_CM = (12.0, 9.0)
 DEFAULT_GRID = True
 _SAVEFIG_LOCK = Lock()
+
+
+def _output_path(
+    name: str | Path, inputs: Sequence[Path], root_dir: Path | str | None, overwrite: bool
+) -> Path:
+    if not isinstance(overwrite, bool):
+        raise TypeError("overwrite must be a boolean.")
+    path = _resolve_path(name, root_dir=root_dir, must_exist=False)
+    if path.exists():
+        if any(path.samefile(src) for src in inputs):
+            raise ValueError(f"Output would overwrite an input file: {path}")
+        if not overwrite:
+            raise FileExistsError(
+                f"Output already exists: {path}. Choose a new path or set overwrite."
+            )
+        if not path.is_file():
+            raise ValueError(f"Expected an output file: {path}")
+    return path
+
+
+@contextmanager
+def _output_target(path: Path, overwrite: bool) -> Iterator[Path]:
+    """Writers create files exclusively. Stage replacements until the write succeeds."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not overwrite:
+        yield path
+        return
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        yield staged
+        staged.replace(path)
+
+
+def _save_csv(
+    frame: pd.DataFrame,
+    output_path: str | None,
+    inputs: Sequence[Path],
+    root_dir: Path | str | None,
+    overwrite: bool,
+) -> str | None:
+    if output_path is None:
+        return None
+    path = _output_path(output_path, inputs, root_dir, overwrite)
+    with _output_target(path, overwrite) as target:
+        frame.to_csv(target, mode="x", index=False)
+    return str(path)
 
 
 def _load_dataframe(path: Path, *, delimiter: str | None = None) -> pd.DataFrame:
@@ -136,6 +184,7 @@ def detect_sweeps(
     split_output_dir: str | None = None,
     param_col: str | None = None,
     param_label: str | None = None,
+    overwrite: bool = False,
     root_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Detect field-sweep segments with ``DataSplitter`` and optionally export split CSVs."""
@@ -156,7 +205,7 @@ def detect_sweeps(
     output_dir: Path | None = None
     if split_output_dir is not None:
         output_dir = _resolve_path(split_output_dir, root_dir=root_dir, must_exist=False)
-        output_dir.mkdir(parents=True, exist_ok=True)
+    exports: list[tuple[Path, pd.DataFrame]] = []
 
     segment_summaries: list[dict[str, Any]] = []
     for idx, (seg, seg_df) in enumerate(zip(segments, split_dfs, strict=True), start=1):
@@ -177,8 +226,8 @@ def detect_sweeps(
                 param_label=param_label or param_col,
                 param_value=param_value,
             )
-            out_file = _resolve_path(output_dir / fname, root_dir=output_dir, must_exist=False)
-            seg_df.to_csv(out_file, index=False)
+            out_file = _output_path(output_dir / fname, [path], output_dir, overwrite)
+            exports.append((out_file, seg_df))
             saved_path = str(out_file)
 
         segment_summaries.append(
@@ -196,6 +245,13 @@ def detect_sweeps(
                 "saved_path": saved_path,
             }
         )
+
+    # Check every destination before starting a multi-file export.
+    if len({out for out, _ in exports}) != len(exports):
+        raise ValueError("Multiple sweeps resolve to the same output file.")
+    for out, frame in exports:
+        with _output_target(out, overwrite) as target:
+            frame.to_csv(target, mode="x", index=False)
 
     return _json_safe(
         {
@@ -221,6 +277,7 @@ def select_acquired_scan(
     time_unit: Literal["D", "h", "m", "s", "ms", "us", "ns"] | None = None,
     delimiter: str | None = None,
     output_path: str | None = None,
+    overwrite: bool = False,
     root_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Select an acquired scan via ``DataSplitter.select_scan`` without interpolation."""
@@ -248,12 +305,7 @@ def select_acquired_scan(
         time_unit=time_unit,
     )
 
-    saved_path: str | None = None
-    if output_path is not None:
-        out = _resolve_path(output_path, root_dir=root_dir, must_exist=False)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        selected_df.to_csv(out, index=False)
-        saved_path = str(out)
+    saved_path = _save_csv(selected_df, output_path, [path], root_dir, overwrite)
 
     return _json_safe(
         {
@@ -265,6 +317,69 @@ def select_acquired_scan(
     )
 
 
+def _symmetrize_sweep(
+    ori_df: pd.DataFrame,
+    index_col: str,
+    cols: list[str],
+    *,
+    neutral_point: float = 0,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return even and odd components of one sweep about ``neutral_point``.
+
+    For center c and distance d, combine values at c+d and c-d as (right ± left)/2.
+    The output field is c+d. Interpolate only within both measured domains. A
+    measured center belongs to both sides. Split repeated sweeps before calling.
+    """
+    if not cols or len(set(cols)) != len(cols) or index_col in cols:
+        raise ValueError("Specify distinct value columns separate from the field.")
+    field = ori_df[index_col].to_numpy(dtype=float)
+    if not np.isfinite(neutral_point) or not np.isfinite(field).all():
+        raise ValueError("Field values and neutral_point must be finite.")
+    if "_plot_segment" in ori_df:
+        segments = ori_df["_plot_segment"]
+        if segments.isna().any() or segments.nunique() != 1:
+            raise ValueError("Select one complete _plot_segment before symmetrizing.")
+    # Sorting a round trip can silently pair unrelated branches with distinct fields.
+    steps = np.diff(field)
+    if np.any(steps == 0):
+        raise ValueError("Repeated field values. Split sweeps or aggregate repeats first.")
+    if np.any(steps < 0) and np.any(steps > 0):
+        raise ValueError("Field direction changes. Split sweeps before symmetrizing.")
+    order = np.arange(len(field))
+    if np.any(steps < 0):
+        order = order[::-1]
+    offset = field - neutral_point
+    if not (np.any(offset < 0) and np.any(offset > 0)):
+        raise ValueError("A sweep must have data on both sides of neutral_point.")
+
+    left = order[offset[order] <= 0][::-1]
+    right = order[offset[order] >= 0]
+    dl, dr = -offset[left], offset[right]
+    # Mirrored linspace values can differ by a few rounding units. Pair only
+    # across sides and cap the tolerance below the smallest measured step.
+    tolerance = min(4 * np.finfo(float).eps * np.max(np.abs(field)), np.abs(steps).min() / 4)
+    insertion = np.searchsorted(dr, dl)
+    below = dr[np.maximum(0, insertion - 1)]
+    above = dr[np.minimum(len(dr) - 1, insertion)]
+    nearest = np.where(np.abs(dl - below) <= np.abs(dl - above), below, above)
+    dl = np.where(np.abs(dl - nearest) <= tolerance, nearest, dl)
+    distances = np.union1d(dl, dr)
+    lower, upper = max(dl[0], dr[0]), min(dl[-1], dr[-1])
+    distances = distances[(distances >= lower) & (distances <= upper)]
+    if not len(distances):
+        raise ValueError("No overlapping field distances on the two sides of neutral_point.")
+
+    even = pd.DataFrame({index_col: neutral_point + distances})
+    odd = even.copy()
+    for col in cols:
+        values = ori_df[col].to_numpy(dtype=float)
+        positive = np.interp(distances, dr, values[right])
+        negative = np.interp(distances, dl, values[left])
+        even[f"{col}_sym"] = (positive + negative) / 2
+        odd[f"{col}_antisym"] = (positive - negative) / 2
+    return even, odd
+
+
 def analyze_sweep_symmetrization(
     file_path: str,
     field_col: str,
@@ -274,9 +389,10 @@ def analyze_sweep_symmetrization(
     mode: Literal["sym", "antisym", "both"] = "both",
     delimiter: str | None = None,
     output_path: str | None = None,
+    overwrite: bool = False,
     root_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Symmetrize/antisymmetrize magnetotransport data using ``pyomnix.utils.data.symmetrize``."""
+    """Pair one field sweep on the shared domain, keeping the manual symmetrize API separate."""
     path = _resolve_path(file_path, root_dir=root_dir, must_exist=True)
     df = _load_dataframe(path, delimiter=delimiter)
     cols = [value_cols] if isinstance(value_cols, str) else list(value_cols)
@@ -284,22 +400,20 @@ def analyze_sweep_symmetrization(
     if missing:
         raise ValueError(f"Missing column(s) {missing}. Available: {list(df.columns)}")
 
-    sym_df, antisym_df = symmetrize(df, field_col, cols, neutral_point=neutral_point)
+    sym_df, antisym_df = _symmetrize_sweep(df, field_col, cols, neutral_point=neutral_point)
 
     if mode == "sym":
         combined = sym_df
     elif mode == "antisym":
         combined = antisym_df
-    else:
+    elif mode == "both":
         combined = pd.concat([sym_df, antisym_df.drop(columns=[field_col])], axis=1)
+    else:
+        raise ValueError(f"Invalid symmetrization mode: {mode}")
 
-    saved_path: str | None = None
-    if output_path is not None:
-        out = _resolve_path(output_path, root_dir=root_dir, must_exist=False)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        combined.to_csv(out, index=False)
-        saved_path = str(out)
-
+    fields = combined[field_col].to_numpy()
+    zero = np.flatnonzero(fields == 0)
+    center = np.flatnonzero(fields == neutral_point)
     summary_cols: dict[str, dict[str, Any]] = {}
     for col in combined.columns:
         if col == field_col:
@@ -310,9 +424,12 @@ def analyze_sweep_symmetrization(
             "min": float(np.min(finite)) if len(finite) else None,
             "max": float(np.max(finite)) if len(finite) else None,
             "mean": float(np.mean(finite)) if len(finite) else None,
-            "zero_field_value": float(finite[0]) if len(finite) else None,
-            "max_field_value": float(finite[-1]) if len(finite) else None,
+            "zero_field_value": vals[zero[0]] if len(zero) else None,
+            "neutral_point_value": vals[center[0]] if len(center) else None,
+            "max_field_value": vals[-1],
         }
+
+    saved_path = _save_csv(combined, output_path, [path], root_dir, overwrite)
 
     return _json_safe(
         {
@@ -346,6 +463,7 @@ def summarize_plateau_events(
     time_col: str = "time_since_pulse_s",
     delimiter: str | None = None,
     output_path: str | None = None,
+    overwrite: bool = False,
     root_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Optionally label consecutive plateaus and summarize events via ``pyomnix.utils.events``."""
@@ -365,12 +483,7 @@ def summarize_plateau_events(
         time_col=time_col,
     )
 
-    saved_path: str | None = None
-    if output_path is not None:
-        out = _resolve_path(output_path, root_dir=root_dir, must_exist=False)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        summary_df.to_csv(out, index=False)
-        saved_path = str(out)
+    saved_path = _save_csv(summary_df, output_path, [path], root_dir, overwrite)
 
     return _json_safe(
         {
@@ -393,6 +506,7 @@ def compute_branch_difference(
     tolerance: float = 0.0,
     delimiter: str | None = None,
     output_path: str | None = None,
+    overwrite: bool = False,
     root_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Subtract two strictly monotonic branches via ``pyomnix.utils.events.branch_difference``."""
@@ -413,12 +527,7 @@ def compute_branch_difference(
     diff_col = f"{y_col}_difference"
     diff_vals = diff_df[diff_col].to_numpy(dtype=float)
 
-    saved_path: str | None = None
-    if output_path is not None:
-        out = _resolve_path(output_path, root_dir=root_dir, must_exist=False)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        diff_df.to_csv(out, index=False)
-        saved_path = str(out)
+    saved_path = _save_csv(diff_df, output_path, [lpath, rpath], root_dir, overwrite)
 
     return _json_safe(
         {
@@ -505,15 +614,26 @@ def list_palettes(
     *,
     category: str | None = None,
     count: int | None = None,
+    query: str | None = None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
-    """List curated PyOmnix publication and theme colour palettes."""
+    """Filter palettes by name. Count selects colors, limit caps total results."""
     if count is not None and count not in (2, 3, 4, 5):
         raise ValueError("count must be one of 2, 3, 4, 5 when specified.")
 
-    cat_filter = category.strip().lower() if category else None
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be positive.")
+    name_filter = query.strip().casefold() if query else ""
+    cat_filter = category.strip().casefold() if category else ""
+
+    def matches(name: str, group: str) -> bool:
+        return name_filter in name.casefold() and cat_filter in group.casefold()
+
     discrete: list[dict[str, Any]] = []
     for preset in PRESETS:
-        if cat_filter and cat_filter not in preset.category.lower():
+        if limit is not None and len(discrete) == limit:
+            break
+        if not matches(preset.name, preset.category):
             continue
         colors = list(preset.colors_for(count)) if count is not None else list(preset.colors)
         discrete.append(
@@ -526,6 +646,8 @@ def list_palettes(
         )
 
     gradient_sample_count = count if count is not None else 5
+    remaining = None if limit is None else limit - len(discrete)
+    gradient_matches = [g for g in GRADIENT_PRESETS if matches(g.name, g.category)]
     gradients = [
         {
             "name": g.name,
@@ -534,13 +656,18 @@ def list_palettes(
             "colors": list(g.colors_for(gradient_sample_count)),
             "note": g.note,
         }
-        for g in GRADIENT_PRESETS
-        if not cat_filter or cat_filter in g.category.lower()
+        for g in gradient_matches[:remaining]
     ]
 
+    if remaining is not None:
+        remaining -= len(gradients)
+    classic = [k for k in color_preset.Presets if matches(k, "classic")]
     legacy_presets = {
-        k: [f"#{int(r * 255):02X}{int(g * 255):02X}{int(b * 255):02X}" for r, g, b in v]
-        for k, v in color_preset.Presets.items()
+        k: [
+            f"#{int(r * 255):02X}{int(g * 255):02X}{int(b * 255):02X}"
+            for r, g, b in color_preset.Presets[k]
+        ]
+        for k in classic[:remaining]
     }
 
     return _json_safe(
@@ -552,6 +679,46 @@ def list_palettes(
             "classic_presets": legacy_presets,
         }
     )
+
+
+def _point_stats(x: np.ndarray, y: np.ndarray, valid: np.ndarray, name: str) -> dict[str, Any]:
+    count = int(valid.sum())
+    if not count:
+        raise ValueError(f"No finite coordinate pairs to plot for {name!r}.")
+    return {
+        "total": valid.size,
+        "valid": count,
+        "excluded": valid.size - count,
+        "x_range": [x[valid].min(), x[valid].max()],
+        "y_range": [y[valid].min(), y[valid].max()],
+    }
+
+
+def _line_runs(valid: np.ndarray, segments: pd.Series | None) -> list[np.ndarray]:
+    indices = np.flatnonzero(valid)
+    breaks = np.diff(indices) != 1
+    if segments is not None:
+        if segments.isna().any():
+            raise ValueError("Missing _plot_segment labels.")
+        ids = segments.to_numpy()[indices]
+        breaks |= ids[1:] != ids[:-1]
+    return np.split(indices, np.flatnonzero(breaks) + 1)
+
+
+def _plot_line(
+    ax: Any,
+    x: np.ndarray,
+    y: np.ndarray,
+    valid: np.ndarray,
+    segments: pd.Series | None,
+    params: dict[str, Any],
+) -> int:
+    """Keep acquisition breaks and missing points visible, including isolated samples."""
+    runs = _line_runs(valid, segments)
+    continuation = {**params, "label": "_nolegend_"}
+    for i, run in enumerate(runs):
+        ax.plot(x[run], y[run], **(params if i == 0 else continuation))
+    return len(runs)
 
 
 def render_scientific_plot(
@@ -571,6 +738,7 @@ def render_scientific_plot(
     grid: bool = DEFAULT_GRID,
     delimiter: str | None = None,
     candle_bins: int = 20,
+    overwrite: bool = False,
     root_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Render a headless, thread-safe publication-grade plot via Matplotlib OO API.
@@ -582,8 +750,7 @@ def render_scientific_plot(
     src_path = _resolve_path(file_path, root_dir=root_dir, must_exist=True)
     if not Path(output_path).suffix:
         output_path = f"{output_path}.png"
-    out_path = _resolve_path(output_path, root_dir=root_dir, must_exist=False)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path = _output_path(output_path, [src_path], root_dir, overwrite)
 
     if len(figsize_cm) != 2:
         raise ValueError("figsize_cm must be a 2-element sequence (width_cm, height_cm).")
@@ -596,76 +763,96 @@ def render_scientific_plot(
     )
 
     plotted_series: list[str] = []
+    points: dict[str, dict[str, Any]] = {}
 
     if kind == "grid_heatmap":
         gdata = GridData.load(src_path)
         xx, yy = gdata.mesh()
+        points["z"] = _point_stats(xx, yy, np.isfinite(gdata.z), "z")
         mesh = ax.pcolormesh(xx, yy, gdata.z, cmap=cmap, shading="auto")
         fig.colorbar(mesh, ax=ax)
         ax.set_xlabel(xlabel or "x")
         ax.set_ylabel(ylabel or "y")
         plotted_series = ["z"]
     else:
+        if kind not in ("line", "scatter", "candle"):
+            raise ValueError(f"Unknown plot kind: {kind}")
         df = _load_dataframe(src_path, delimiter=delimiter)
         if not x_col:
             raise ValueError(f"x_col is required for kind={kind!r}.")
         if y_cols is None:
             raise ValueError(f"y_cols is required for kind={kind!r}.")
+        if not y_list:
+            raise ValueError("At least one y column is required.")
         missing = [c for c in [x_col, *y_list] if c not in df.columns]
         if missing:
             raise ValueError(f"Missing column(s) {missing}. Available: {list(df.columns)}")
 
         colors = _resolve_palette_colors(palette, max(2, min(5, len(y_list))))
-        x_vals = pd.to_numeric(df[x_col], errors="coerce")
+        x_vals = pd.to_numeric(df[x_col], errors="coerce").to_numpy(dtype=float)
 
         if kind == "candle":
             if len(y_list) != 1:
                 raise ValueError("kind='candle' expects a single y column.")
             y_col = y_list[0]
-            candle_df = scatter_to_candle(df, x_col=x_col, y_col=y_col, num_bins=candle_bins)
-            if not candle_df.empty:
-                xs = candle_df["x"].to_numpy(dtype=float)
-                lows = candle_df["low"].to_numpy(dtype=float)
-                highs = candle_df["high"].to_numpy(dtype=float)
-                starts = candle_df["start"].to_numpy(dtype=float)
-                ends = candle_df["end"].to_numpy(dtype=float)
-                widths = candle_df["width"].to_numpy(dtype=float)
-                style = params[0, 0, 0]
-                ax.vlines(
-                    xs, lows, highs, color=colors[0],
-                    linewidth=style["linewidth"], alpha=style["alpha"],
-                )
-                bottoms = np.minimum(starts, ends)
-                heights = np.maximum(np.abs(ends - starts), 1e-12)
-                bar_colors = [
-                    colors[0] if e >= s else colors[1 % len(colors)]
-                    for s, e in zip(starts, ends, strict=True)
-                ]
-                ax.bar(
-                    xs,
-                    heights,
-                    bottom=bottoms,
-                    width=widths,
-                    color=bar_colors,
-                    edgecolor=colors[0],
-                    linewidth=style["markeredgewidth"],
-                    alpha=style["alpha"],
-                    label=f"{y_col} (candle)",
-                )
+            if candle_bins <= 0:
+                raise ValueError("candle_bins must be positive.")
+            y_vals = pd.to_numeric(df[y_col], errors="coerce").to_numpy(dtype=float)
+            if not np.isfinite(x_vals).any():
+                # The candle aggregator also supports timestamp axes.
+                x_vals = pd.to_datetime(df[x_col], errors="coerce").to_numpy(dtype="datetime64[ns]")
+            valid = np.isfinite(x_vals) & np.isfinite(y_vals)
+            points[y_col] = _point_stats(x_vals, y_vals, valid, y_col)
+            cleaned = pd.DataFrame({x_col: x_vals[valid], y_col: y_vals[valid]})
+            candle_df = scatter_to_candle(cleaned, x_col=x_col, y_col=y_col, num_bins=candle_bins)
+            if candle_df.empty:
+                raise ValueError(f"No candles to plot for {y_col!r}.")
+            xs = candle_df["x"].to_numpy()
+            lows = candle_df["low"].to_numpy(dtype=float)
+            highs = candle_df["high"].to_numpy(dtype=float)
+            starts = candle_df["start"].to_numpy(dtype=float)
+            ends = candle_df["end"].to_numpy(dtype=float)
+            widths = candle_df["width"].to_numpy()
+            style = params[0, 0, 0]
+            ax.vlines(
+                xs, lows, highs, color=colors[0],
+                linewidth=style["linewidth"], alpha=style["alpha"],
+            )
+            bottoms = np.minimum(starts, ends)
+            heights = np.maximum(np.abs(ends - starts), 1e-12)
+            bar_colors = [
+                colors[0] if e >= s else colors[1 % len(colors)]
+                for s, e in zip(starts, ends, strict=True)
+            ]
+            ax.bar(
+                xs,
+                heights,
+                bottom=bottoms,
+                width=widths,
+                color=bar_colors,
+                edgecolor=colors[0],
+                linewidth=style["markeredgewidth"],
+                alpha=style["alpha"],
+                label=f"{y_col} (candle)",
+            )
             plotted_series = [y_col]
         else:
             for idx, y_col in enumerate(y_list):
-                y_vals = pd.to_numeric(df[y_col], errors="coerce")
+                y_vals = pd.to_numeric(df[y_col], errors="coerce").to_numpy(dtype=float)
+                valid = np.isfinite(x_vals) & np.isfinite(y_vals)
+                points[y_col] = _point_stats(x_vals, y_vals, valid, y_col)
                 style = params[0, 0, idx]
                 style["label"] = y_col
                 if palette is not None or len(y_list) > 1:
                     style["color"] = colors[idx % len(colors)]
                 if kind == "line":
-                    ax.plot(x_vals, y_vals, **style)
+                    points[y_col]["segments"] = _plot_line(
+                        ax, x_vals, y_vals, valid, df.get("_plot_segment"), style
+                    )
                 else:
                     # Scatter sizes are areas in pt². Use the series color for hollow outlines.
                     ax.scatter(
-                        x_vals, y_vals, marker=style["marker"],
+                        x_vals[valid], y_vals[valid], marker=style["marker"],
                         s=style["markersize"] ** 2, facecolors=style["markerfacecolor"],
                         edgecolors=style["color"], linewidths=style["markeredgewidth"],
                         alpha=style["alpha"], label=y_col,
@@ -681,8 +868,13 @@ def render_scientific_plot(
         ax.set_title(title)
     DataManipulator.polish_axes(ax, grid=grid and kind != "grid_heatmap")
     style_figure_text(fig)
-    with _SAVEFIG_LOCK:
-        fig.savefig(out_path, dpi=dpi, bbox_inches="tight")
+    fmt = out_path.suffix[1:].lower()
+    if fmt not in fig.canvas.get_supported_filetypes():
+        raise ValueError(f"Unsupported plot format: {fmt}")
+    with _output_target(out_path, overwrite) as target, target.open("xb") as handle:
+        # Matplotlib renderers share font and mathtext caches across figures.
+        with _SAVEFIG_LOCK:
+            fig.savefig(handle, format=fmt, dpi=dpi, bbox_inches="tight")
 
     return _json_safe(
         {
@@ -690,6 +882,7 @@ def render_scientific_plot(
             "output_path": str(out_path),
             "kind": kind,
             "series": plotted_series,
+            "points": points,
             "dpi": dpi,
             "size_bytes": out_path.stat().st_size,
         }

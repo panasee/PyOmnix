@@ -15,6 +15,7 @@ from .data import (
     loop_diff,
     match_with_tolerance,
     rename_duplicates,
+    scatter_to_candle,
     symmetrize,
 )
 from .env import is_notebook, set_envs

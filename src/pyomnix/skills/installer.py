@@ -16,7 +16,7 @@ import shutil
 from collections.abc import Sequence
 from pathlib import Path
 
-SKILL_FILES = ("SKILL.md", "reference.md", "examples.md")
+SKILL_FILES = ("SKILL.md", "reference.md", "examples.md", "ai-api.md")
 
 _TARGET_RELATIVE_DIRS: dict[str, Path] = {
     "antigravity": Path(".agents") / "skills" / "pyomnix",
@@ -54,19 +54,18 @@ def install_skill(
     """Copy packaged PyOmnix skill files into ``destination``."""
     src_dir = get_skill_source_dir()
     dst_dir = Path(destination).expanduser().resolve()
-    dst_dir.mkdir(parents=True, exist_ok=True)
-
-    copied: list[Path] = []
-    for filename in SKILL_FILES:
-        src = src_dir / filename
+    files = [dst_dir / name for name in SKILL_FILES]
+    for dst in files:
+        src = src_dir / dst.name
         if not src.is_file():
-            continue
-        dst = dst_dir / filename
+            raise FileNotFoundError(f"Missing packaged skill file: {src}")
         if dst.exists() and not overwrite:
             raise FileExistsError(f"Skill file already exists and overwrite=False: {dst}")
-        shutil.copy2(src, dst)
-        copied.append(dst)
-    return copied
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for dst in files:
+        shutil.copy2(src_dir / dst.name, dst)
+    return files
 
 
 def main(argv: Sequence[str] | None = None) -> int:

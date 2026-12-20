@@ -16,10 +16,11 @@ import logging
 import os
 import sys
 import traceback
-from typing import NoReturn
+from copy import copy
 from datetime import datetime
 from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
 from pathlib import Path
+from typing import NoReturn
 
 # Default logger instance
 DEFAULT_LOGGER = None
@@ -60,7 +61,9 @@ class OmnixLogger(logging.Logger):
         """
         log_message = message if message is not None else str(exception_type)
 
-        self.log(log_level, log_message, exc_info=include_traceback)
+        # The data CLI reports the exception once as JSON on stderr.
+        if not _is_data_cli():
+            self.log(log_level, log_message, exc_info=include_traceback)
 
         raise exception_type(log_message)
 
@@ -85,12 +88,20 @@ class OmnixLogger(logging.Logger):
             exception_type: If condition is False
         """
         if not condition:
-            self.log(log_level, message)
-            raise exception_type(message)
+            self.raise_error(message, exception_type, log_level, include_traceback=False)
 
 
 # use the custom logger class to replace the default logger class
 logging.setLoggerClass(OmnixLogger)
+
+
+def _is_data_cli() -> bool:
+    if not sys.argv:
+        return False
+    argv0 = sys.argv[0].replace("\\", "/").lower()
+    return Path(argv0).name in {"pyomnix-data", "pyomnix-data.exe"} or argv0.endswith(
+        "pyomnix/mcp/cli.py"
+    )
 
 
 def _is_stdio_cli_process() -> bool:
@@ -98,11 +109,27 @@ def _is_stdio_cli_process() -> bool:
     if not sys.argv:
         return False
     argv0 = sys.argv[0]
+    if argv0 == "-m":
+        # Python imports the parent package before replacing argv[0] with a filename.
+        args = sys.orig_argv
+        return any(
+            flag == "-m" and module in {"pyomnix.mcp", "pyomnix.mcp.cli", "pyomnix.mcp.server"}
+            for flag, module in zip(args, args[1:], strict=False)
+        )
     prog = Path(argv0).name.lower()
-    if prog in {"pyomnix-mcp", "pyomnix-mcp.exe", "pyomnix-data", "pyomnix-data.exe"}:
+    if prog.removesuffix(".exe") in {"pyomnix-mcp", "pyomnix-skill"} or _is_data_cli():
         return True
     normalized = argv0.replace("\\", "/").lower()
-    return normalized.endswith("pyomnix/mcp/__main__.py")
+    return normalized.endswith(("pyomnix/mcp/__main__.py", "pyomnix/mcp/server.py"))
+
+
+class _OmnixFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        # Other libraries register DEBUG2 at 5. Keep our name local to our handlers.
+        if record.levelno == LoggerConfig.TRACE and record.levelname != "TRACE":
+            record = copy(record)
+            record.levelname = "TRACE"
+        return super().format(record)
 
 
 def setup_logger(
@@ -152,17 +179,17 @@ def setup_logger(
         new_logger.removeHandler(handler)
 
     # Create formatter
-    formatter = logging.Formatter(log_format, datefmt=date_format)
+    formatter = _OmnixFormatter(log_format, datefmt=date_format)
 
     # Console handler (defaults to stdout; routes to stderr for MCP/CLI stdio safety)
     stdio_cli = _is_stdio_cli_process()
-    default_stream = "stderr" if stdio_cli else "stdout"
-    stream_pref = os.getenv("PYOMNIX_LOG_STREAM", default_stream).strip().lower()
-    console_stream = sys.stderr if stream_pref == "stderr" else sys.stdout
+    stream_pref = os.getenv("PYOMNIX_LOG_STREAM", "stdout").strip().lower()
+    console_stream = sys.stderr if stdio_cli or stream_pref == "stderr" else sys.stdout
     console_handler = logging.StreamHandler(console_stream)
     console_handler.setFormatter(formatter)
     # Set console handler level (use console_level if provided, otherwise use log_level)
-    console_handler.setLevel(console_level if console_level is not None else log_level)
+    level = console_level if console_level is not None else log_level
+    console_handler.setLevel(max(level, logging.WARNING) if stdio_cli else level)
     new_logger.addHandler(console_handler)
 
     # File handler (if log_file is specified and not disabled for headless MCP/CLI runs)

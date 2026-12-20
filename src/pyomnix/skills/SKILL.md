@@ -1,118 +1,48 @@
 ---
 name: pyomnix
-description: Use PyOmnix as a scientific data/plotting toolkit and as the shared AI & MCP foundation for PyOmnix, pyflexlab, and downstream libraries. Covers DataManipulator, DataSplitter, GridData, utils.events, pyomnix.ai (PydanticAI v2 sessions, hardware safety approvals, fallback models, JSONL audit, subagent delegation), and pyomnix.mcp (composable MCP server base, 9 scientific tools, JSON CLI).
+description: Use PyOmnix to check batches of experimental data, compare curves across files, split field sweeps, analyze magnetotransport or pulse measurements, reconstruct scan grids, and make scientific plots. Also use for PyOmnix CLI, MCP and embedded model API integration.
 ---
 
-# PyOmnix Skill
+# PyOmnix for local scientific work
 
-PyOmnix serves two roles:
-1. **Scientific Data & Visualization Toolkit**: experimental sweep splitting, 2D scan grids, magnetotransport processing, publication Matplotlib/Plotly plotting, and PyQt6 GUIs.
-2. **Shared AI & MCP Foundation**: reusable PydanticAI v2 + MCP SDK v2 base layer designed for `pyomnix`, `pyflexlab`, and other downstream libraries.
+Use the project's Python environment. The scientific functions and `pyomnix-data` run locally without model credentials or an MCP server. Use an already configured MCP connection when convenient. For custom analysis or multi-panel figures, call Python directly.
 
-## Installation Profiles
+## Choose a workflow
 
-```bash
-pip install pyomnix                # Core scientific data + Matplotlib/Plotly plotting
-pip install "pyomnix[ai]"          # Embedded AI foundation (PydanticAI v2 + 6 providers)
-pip install "pyomnix[mcp]"         # Composable MCP server base + pyomnix-mcp
-pip install "pyomnix[gui]"         # PyQt6 EasyData & Palette Workbench GUIs
-pip install "pyomnix[gdrive]"      # Optional Google Drive fsspec helper
-pip install "pyomnix[all]"         # Everything
-```
-
-Environment paths: set `OMNIX_PATH` or `PYLAB_DB_LOCAL` (shared with `pyflexlab`).
-
----
-
-## 1. Agent-Native CLI & Composable MCP Base (`pyomnix.mcp`)
-
-### JSON CLI (`pyomnix-data`)
-
-Logs go to `stderr`; `stdout` is strictly valid JSON:
-
-```bash
-pyomnix-data inspect sweep.csv
-pyomnix-data sweeps sweep.csv --field-col B --min-points 10 --split-output-dir ./splits
-pyomnix-data select-scan scans.csv --parameter T --target 4.2 --output scan_4p2K.csv
-pyomnix-data symmetrize sweep.csv --field-col B --value-cols Rxx Rxy --mode both --output sym.csv
-pyomnix-data events pulses.csv --value-col I_read --plateau-col V_pulse --group-cols pulse_id
-pyomnix-data branch-diff up.csv down.csv --x-col B --y-col Rxx --method linear --output diff.csv
-pyomnix-data grid scan_grid.npz
-pyomnix-data plot sweep.csv --x-col B --y-cols Rxx Rxy --palette "Nature · 经典" --output fig.png
-pyomnix-data palettes --category "期刊风格" --count 4
-```
-
-### Standalone & Composable MCP Server (`pyomnix-mcp` / `pyomnix.mcp.base`)
-
-Expose PyOmnix's 9 scientific tools + `pyomnix://skill` resource to Antigravity, Claude Code, Codex, or any MCP client:
-
-```json
-{
-  "mcpServers": {
-    "pyomnix": {
-      "command": "pyomnix-mcp",
-      "args": ["--root", "/path/to/lab/data"]
-    }
-  }
-}
-```
-
-Downstream libraries (such as `pyflexlab`) can build their own MCP server in a few lines and mount PyOmnix's scientific tools directly:
-
-```python
-from pyomnix.mcp import configure_stdio_logging, create_base_mcp_server, register_pyomnix_tools
-
-configure_stdio_logging()
-server = create_base_mcp_server("pyflexlab", instructions="Lab hardware & analysis MCP")
-register_pyomnix_tools(server, root_dir="./lab_data")
-```
-
-### Sync Packaged Skill (`pyomnix-skill`)
-
-```bash
-pyomnix-skill install --target antigravity  # or claude | codex | gemini
-```
-
----
-
-## 2. Shared AI Foundation (`pyomnix.ai`)
-
-### Providers, Logical Profiles & Resilience
-
-Precedence: **explicit arguments > environment variables / `.env` > optional `{OMNIX_PATH}/api_config.json`**.
-
-| Spec Prefix | Backend | Primary Env Vars |
+| Task | CLI command or Python entry point | Check before proceeding |
 |---|---|---|
-| `openai:<model>` | OpenAI API | `OPENAI_API_KEY`, `OPENAI_BASE_URL` |
-| `anthropic:<model>` | Anthropic API | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` |
-| `deepseek:<model>` | DeepSeek API | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` |
-| `gemini:<model>` | Google Gemini API | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) |
-| `google_cloud:<model>` | Vertex AI | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_APPLICATION_CREDENTIALS` (or `GOOGLE_CLOUD_API_KEY`) |
-| `openai_compatible:<model>` | Custom OpenAI-compatible | `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_API_KEY` (or custom key in `api_config.json`) |
+| Understand a file | `inspect` | Column names, units, missing values, acquisition order |
+| Check a batch of tables | `dataset` | Common columns, invalid values, repeats and sweep directions |
+| Overlay runs and save a reproducible plot | `compare` | Choose explicit inputs, verify equal units and provide one label per file |
+| Separate field sweeps | `sweeps` | Direction, endpoints and row counts of each branch |
+| Select a real scan | `select-scan` | Actual parameter, drift and number of segments |
+| Separate even and odd signals | `symmetrize` | One strictly monotonic segment and overlap on both sides of the center |
+| Compare branches | `branch-diff` | Sign is left minus right, record the matching method |
+| Summarize pulses | `events` | Group IDs and sample counts in the selected window |
+| Check a saved 2D scan | `grid` | Coverage, visits, missing cells and calibrated coordinates |
+| Preview a plot | `plot` and `palettes` | Check valid and excluded point counts for every series |
+| Prepare a static figure | `DataManipulator.init_canvas` or `init_mosaic_canvas` | Dimensions in cm, units, labels, panel alignment |
+| Interactive Plotly or live Dash request | `DataManipulator.live_plot_init` | Use when the user asks for interactivity |
 
-- **Profiles**: Set `PYOMNIX_AI_MODEL`, `PYOMNIX_AI_MODEL_FAST`, `PYOMNIX_AI_MODEL_REASONING`, `PYOMNIX_AI_MODEL_VISION`, `PYOMNIX_AI_PROFILE_<ROLE>` (or `"profiles"` in `api_config.json`) and call `create_model("vision")`.
-- **Fallback**: `create_fallback_model(["vision", "deepseek:deepseek-chat"])` automatically fails over on transient API errors.
+```bash
+pyomnix-data inspect sweep.csv --sample-rows 3
+pyomnix-data sweeps sweep.csv --field-col B
+pyomnix-data palettes --query Nature --count 4 --limit 2
+pyomnix-data plot sweep.csv --x-col B --y-cols Rxx --output results/preview.png
+```
 
-### Multi-Library Foundation Pillars
+If the launcher is unavailable in the selected environment, use `python -m pyomnix.mcp.cli` with the same arguments. Use `--root DIR` before the command to resolve all file arguments under DIR. Check the exit code. Success returns JSON on stdout. On failure read the final error on stderr.
 
-- **Persistent Sessions (`pyomnix.ai.session`)**: `AISession` + `MemorySessionStore` / `JsonSessionStore` / `SqliteSessionStore`, `session.stream(...)`, `compact_message_history(...)` (never splits tool-call/return pairs).
-- **Hardware & State Safety (`pyomnix.ai.safety`)**: `@guarded_tool(risk="hardware", bounds={...}, dry_run=...)`, `ToolPolicy(allow=..., deny=..., require_approval_for=...)`, `run_with_approval`, `cli_approver`, `default_usage_limits(...)`.
-- **Audit & Observability (`pyomnix.ai.audit`)**: `AuditLogger` (JSONL trail + token/tool summary) and `RunAuditRecord`.
-- **Composition & Delegation (`pyomnix.ai.core`)**: `create_agent(..., allow_approval=True)`, `agent_as_tool(...)` (with parent usage forwarding), `pyomnix_function_toolset(...)` (in-process, zero subprocess overhead), `pyomnix_mcp_toolset(...)`, `load_mcp_config_toolsets(...)`, `run_structured`, `run_batch`.
-- **Scientific Presets (`pyomnix.ai.scientific`)**: `review_plot` (`PlotReview`), `evaluate_measurement` (`MeasurementDecision`), `extract_literature_note` (`LiteratureNote`).
+## Keep results traceable
 
----
+- Inspect before transforming. Preserve acquisition order and distinguish measured points from interpolation. Confirm units from the file or experiment context.
+- Write derived files to new paths. Use `--overwrite` or `overwrite=True` only for an intended replacement of a previous result. Inputs to the current tool are protected even then.
+- Check reported ranges and missing points. For a plot, inspect the saved image. Report output paths and any processing choices that affect the interpretation.
 
-## 3. Scientific Data Processing & Plotting
+## Read only the relevant guide
 
-- **`DataManipulator`**: `ObjectArray` storage, static Matplotlib (`init_canvas`, `init_subcanvases`, `init_mosaic_canvas`, `polish_axes`, `label_subplots`, `plot_parameter_series`, `mapping_grid`, `plot_mapping`), live Plotly/Dash (`live_plot_init`, `live_plot_update`, `start_saving`, `create_dash`), `gui_pan_color`, `gui_easy_data`.
-- **`DataSplitter`**: `detect_sweep_segments`, `split_dataframe_by_segments`, `select_scan`.
-- **`utils`**: `GridData` (`save`/`load` `.npz`), `events` (`label_plateaus`, `summarize_events`, `branch_difference`), `data` (`symmetrize`, `scatter_to_candle`, `ObjectArray`, `CacheArray`), `math` (physical constants & SI conversion), `plot`, `files` (`ShPath`).
-- **Logging (`omnix_logger`)**: `setup_logger`, `get_logger`, `close_logger`, `TempLogLevel`. Supports `PYOMNIX_LOG_STREAM=stderr` and `PYOMNIX_DISABLE_FILE_LOG=1`.
+Over MCP, use `pyomnix://skill/<filename>` for these files, e.g. `pyomnix://skill/examples.md`.
 
----
-
-## Additional Resources
-
-- Detailed API signatures: [reference.md](reference.md)
-- Concrete code recipes (including `pyflexlab` integration): [examples.md](examples.md)
+- [examples.md](examples.md) for batch checks, overlays, standalone replotting and recipes from raw sweeps to a two-panel figure, scan selection, pulse statistics and grid reconstruction.
+- [reference.md](reference.md) for imports, CLI and MCP names, parameters, smoothing, units and plotting conventions.
+- [ai-api.md](ai-api.md) for applications that explicitly call model providers, build downstream servers or embed AI sessions.

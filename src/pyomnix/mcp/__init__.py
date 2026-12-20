@@ -9,6 +9,7 @@ from pyomnix.mcp.base import (
     resolve_root_dir,
     resolve_safe_path,
 )
+from pyomnix.mcp.dataset import compare_series, inspect_dataset
 from pyomnix.mcp.tools import (
     analyze_sweep_symmetrization,
     compute_branch_difference,
@@ -30,7 +31,7 @@ def create_mcp_server(*args, **kwargs):
 
 
 def register_pyomnix_tools(*args, **kwargs):
-    """Register PyOmnix's 9 scientific tools onto any MCP server (e.g. ``pyflexlab``)."""
+    """Register PyOmnix's scientific tools onto any MCP server (e.g. ``pyflexlab``)."""
     from pyomnix.mcp.server import register_pyomnix_tools as _register_pyomnix_tools
 
     return _register_pyomnix_tools(*args, **kwargs)
@@ -38,11 +39,13 @@ def register_pyomnix_tools(*args, **kwargs):
 
 __all__ = [
     "analyze_sweep_symmetrization",
+    "compare_series",
     "compute_branch_difference",
     "configure_stdio_logging",
     "create_base_mcp_server",
     "create_mcp_server",
     "detect_sweeps",
+    "inspect_dataset",
     "inspect_grid_file",
     "inspect_tabular_file",
     "json_safe",
