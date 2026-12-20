@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from numpy.typing import ArrayLike, NDArray
 
 from ..omnix_logger import get_logger
+from ..pltconfig import static_style
 from ..utils import (
     CM_TO_INCH,
     ObjectArray,
@@ -734,6 +735,7 @@ class DataManipulator:
         sub_adj: tuple[float] = (0.19, 0.13, 0.97, 0.97, 0.2, 0.2),
         *,
         lines_per_fig: int = 2,
+        headless: bool = False,
         **kwargs,
     ) -> tuple[Figure, Axes, PlotParam]:
         """
@@ -746,15 +748,21 @@ class DataManipulator:
         - figsize_y: the height of the whole figure in cm
         - sub_adj: the adjustment of the subplots (left, bottom, right, top, wspace, hspace)
         - lines_per_fig: the number of lines per figure (used for appointing params)
-        - **kwargs: keyword arguments for the plt.subplots function
+        - headless: use a private Agg figure without registering it with pyplot
+        - **kwargs: plt.subplots options, or dpi and Figure.subplots options when headless
         """
-        import matplotlib.pyplot as plt
-        fig, ax = plt.subplots(
-            n_row,
-            n_col,
-            figsize=(figsize_x * CM_TO_INCH, figsize_y * CM_TO_INCH),
-            **kwargs,
-        )
+        figsize = (figsize_x * CM_TO_INCH, figsize_y * CM_TO_INCH)
+        if headless:
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.figure import Figure
+
+            fig = Figure(figsize=figsize, dpi=kwargs.pop("dpi", static_style.PLOT_DPI))
+            FigureCanvasAgg(fig)
+            ax = fig.subplots(n_row, n_col, **kwargs)
+        else:
+            import matplotlib.pyplot as plt
+
+            fig, ax = plt.subplots(n_row, n_col, figsize=figsize, **kwargs)
         fig.subplots_adjust(
             left=sub_adj[0],
             bottom=sub_adj[1],
@@ -872,9 +880,9 @@ class DataManipulator:
     def polish_axes(
         ax: Axes,
         *,
-        spine_width: float = 0.7,
-        tick_width: float = 0.7,
-        tick_length: float = 4,
+        spine_width: float = static_style.SPINE_WIDTH,
+        tick_width: float = static_style.MAJOR_WIDTH,
+        tick_length: float = static_style.MAJOR_LENGTH,
         grid: bool = False,
     ) -> Axes:
         """
@@ -905,8 +913,8 @@ class DataManipulator:
             direction="in",
             top=True,
             right=True,
-            width=0.5,
-            length=1.5,
+            width=static_style.MINOR_WIDTH,
+            length=static_style.MINOR_LENGTH,
         )
         if grid:
             ax.grid(True, color="0.88", linewidth=0.4)

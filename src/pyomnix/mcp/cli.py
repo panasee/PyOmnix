@@ -12,6 +12,8 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
+from pyomnix.mcp.tools import PLOT_DPI
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -98,7 +100,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plot.add_argument("--title", default=None)
     p_plot.add_argument("--xlabel", default=None)
     p_plot.add_argument("--ylabel", default=None)
-    p_plot.add_argument("--dpi", type=int, default=200)
+    p_plot.add_argument("--dpi", type=int, default=PLOT_DPI)
     p_plot.add_argument("--delimiter", default=None)
 
     p_pal = sub.add_parser("palettes", help="List curated PyOmnix colour palettes.")

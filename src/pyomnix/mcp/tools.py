@@ -11,21 +11,26 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
+from pyomnix.data_process.data_manipulator import DataManipulator
 from pyomnix.data_process.data_splitter import DataSplitter
 from pyomnix.data_process.palette_presets import GRADIENT_PRESETS, PRESETS
 from pyomnix.mcp.base import json_safe as _json_safe
 from pyomnix.mcp.base import resolve_safe_path as _resolve_path
 from pyomnix.pltconfig import color_preset
+from pyomnix.pltconfig.static_style import LEGEND_FONT, PLOT_DPI, style_figure_text
 from pyomnix.utils.data import GridData, scatter_to_candle, symmetrize
 from pyomnix.utils.events import branch_difference, label_plateaus, summarize_events
-from pyomnix.utils.math import CM_TO_INCH
 
 _MAX_PREVIEW_ROWS = 25
+DEFAULT_FIGSIZE_CM = (12.0, 9.0)
+DEFAULT_GRID = True
+_SAVEFIG_LOCK = Lock()
 
 
 def _load_dataframe(path: Path, *, delimiter: str | None = None) -> pd.DataFrame:
@@ -561,21 +566,19 @@ def render_scientific_plot(
     title: str | None = None,
     xlabel: str | None = None,
     ylabel: str | None = None,
-    figsize_cm: Sequence[float] = (12.0, 9.0),
-    dpi: int = 200,
-    grid: bool = True,
+    figsize_cm: Sequence[float] = DEFAULT_FIGSIZE_CM,
+    dpi: int = PLOT_DPI,
+    grid: bool = DEFAULT_GRID,
     delimiter: str | None = None,
     candle_bins: int = 20,
     root_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Render a headless, thread-safe publication-grade plot via Matplotlib OO API.
 
+    Uses the non-TeX canvas style without applying global pyplot settings.
     Supports tabular files (``line``, ``scatter``, ``candle``) and saved
     ``GridData`` ``.npz`` archives (``grid_heatmap``).
     """
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-
     src_path = _resolve_path(file_path, root_dir=root_dir, must_exist=True)
     if not Path(output_path).suffix:
         output_path = f"{output_path}.png"
@@ -584,12 +587,13 @@ def render_scientific_plot(
 
     if len(figsize_cm) != 2:
         raise ValueError("figsize_cm must be a 2-element sequence (width_cm, height_cm).")
-    width_in = float(figsize_cm[0]) * CM_TO_INCH
-    height_in = float(figsize_cm[1]) * CM_TO_INCH
-
-    fig = Figure(figsize=(width_in, height_in), dpi=dpi)
-    FigureCanvasAgg(fig)
-    ax = fig.add_subplot(111)
+    y_list = []
+    if kind != "grid_heatmap" and y_cols is not None:
+        y_list = [y_cols] if isinstance(y_cols, str) else list(y_cols)
+    fig, ax, params = DataManipulator.init_canvas(
+        1, 1, float(figsize_cm[0]), float(figsize_cm[1]),
+        headless=True, dpi=dpi, lines_per_fig=max(1, len(y_list)),
+    )
 
     plotted_series: list[str] = []
 
@@ -607,7 +611,6 @@ def render_scientific_plot(
             raise ValueError(f"x_col is required for kind={kind!r}.")
         if y_cols is None:
             raise ValueError(f"y_cols is required for kind={kind!r}.")
-        y_list = [y_cols] if isinstance(y_cols, str) else list(y_cols)
         missing = [c for c in [x_col, *y_list] if c not in df.columns]
         if missing:
             raise ValueError(f"Missing column(s) {missing}. Available: {list(df.columns)}")
@@ -627,7 +630,11 @@ def render_scientific_plot(
                 starts = candle_df["start"].to_numpy(dtype=float)
                 ends = candle_df["end"].to_numpy(dtype=float)
                 widths = candle_df["width"].to_numpy(dtype=float)
-                ax.vlines(xs, lows, highs, color=colors[0], linewidth=1.1, alpha=0.85)
+                style = params[0, 0, 0]
+                ax.vlines(
+                    xs, lows, highs, color=colors[0],
+                    linewidth=style["linewidth"], alpha=style["alpha"],
+                )
                 bottoms = np.minimum(starts, ends)
                 heights = np.maximum(np.abs(ends - starts), 1e-12)
                 bar_colors = [
@@ -641,33 +648,41 @@ def render_scientific_plot(
                     width=widths,
                     color=bar_colors,
                     edgecolor=colors[0],
-                    linewidth=0.6,
-                    alpha=0.85,
+                    linewidth=style["markeredgewidth"],
+                    alpha=style["alpha"],
                     label=f"{y_col} (candle)",
                 )
             plotted_series = [y_col]
         else:
             for idx, y_col in enumerate(y_list):
                 y_vals = pd.to_numeric(df[y_col], errors="coerce")
-                color = colors[idx % len(colors)]
+                style = params[0, 0, idx]
+                style["label"] = y_col
+                if palette is not None or len(y_list) > 1:
+                    style["color"] = colors[idx % len(colors)]
                 if kind == "line":
-                    ax.plot(x_vals, y_vals, color=color, linewidth=1.6, label=y_col)
+                    ax.plot(x_vals, y_vals, **style)
                 else:
-                    ax.scatter(x_vals, y_vals, color=color, s=18, alpha=0.85, label=y_col)
+                    # Scatter sizes are areas in pt². Use the series color for hollow outlines.
+                    ax.scatter(
+                        x_vals, y_vals, marker=style["marker"],
+                        s=style["markersize"] ** 2, facecolors=style["markerfacecolor"],
+                        edgecolors=style["color"], linewidths=style["markeredgewidth"],
+                        alpha=style["alpha"], label=y_col,
+                    )
                 plotted_series.append(y_col)
 
         ax.set_xlabel(xlabel or x_col)
         ax.set_ylabel(ylabel or (", ".join(y_list) if len(y_list) <= 2 else "Value"))
         if len(plotted_series) > 1 or kind == "candle":
-            ax.legend(frameon=False)
+            ax.legend(edgecolor="black", prop=LEGEND_FONT)
 
     if title:
         ax.set_title(title)
-    if grid and kind != "grid_heatmap":
-        ax.grid(True, linestyle="--", alpha=0.35)
-    ax.tick_params(direction="in", top=True, right=True)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=dpi, bbox_inches="tight")
+    DataManipulator.polish_axes(ax, grid=grid and kind != "grid_heatmap")
+    style_figure_text(fig)
+    with _SAVEFIG_LOCK:
+        fig.savefig(out_path, dpi=dpi, bbox_inches="tight")
 
     return _json_safe(
         {

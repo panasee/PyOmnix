@@ -199,6 +199,61 @@ class TestScientificMCPTools:
             assert out_png.is_file()
             assert res["size_bytes"] > 1000
 
+    def test_plot_style_and_concurrent_canvas_isolation(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        from pyomnix.pltconfig import static_style
+        from pyomnix.utils.plot import PlotParam
+
+        _make_sweep_csv(tmp_path / "sweep.csv")
+        manual, manual_ax = plt.subplots()
+        figures = {}
+        save = Figure.savefig
+
+        def record(fig, handle, **kwargs):
+            assert isinstance(fig.canvas, FigureCanvasAgg) and fig.canvas.manager is None
+            assert dict(plt.rcParams) == before
+            figures[Path(handle.name).stem] = fig
+            return save(fig, handle, **kwargs)
+
+        def render(kind, **kwargs):
+            return render_scientific_plot(
+                "sweep.csv", root_dir=tmp_path, output_path=f"{kind}.png",
+                kind=kind, x_col="B", y_cols="Rxx", **kwargs,
+            )
+
+        monkeypatch.setattr(Figure, "savefig", record)
+        try:
+            with plt.rc_context({"font.size": 17, "figure.dpi": 81}):
+                before = dict(plt.rcParams)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    line = pool.submit(render, "line")
+                    scatter = pool.submit(render, "scatter", dpi=120, grid=False)
+                    assert line.result()["dpi"] == static_style.PLOT_DPI
+                    assert scatter.result()["dpi"] == 120
+                assert dict(plt.rcParams) == before
+                assert plt.gcf() is manual and plt.gca() is manual_ax
+                assert not manual_ax.lines
+        finally:
+            plt.close(manual)
+
+        style = PlotParam(1)[0]
+        ax = figures["line"].axes[0]
+        assert ax.lines[0].get_linewidth() == style["linewidth"]
+        assert ax.lines[0].get_marker() == style["marker"]
+        assert ax.lines[0].get_alpha() == style["alpha"]
+        assert ax.xaxis.label.get_size() == static_style.FONT_SIZE
+        assert ax.spines["left"].get_linewidth() == static_style.SPINE_WIDTH
+        assert ax.get_xgridlines()[0].get_visible()
+        points = figures["scatter"].axes[0]
+        assert points.collections[0].get_sizes()[0] == style["markersize"] ** 2
+        assert points.collections[0].get_alpha() == style["alpha"]
+        assert not any(line.get_visible() for line in points.get_xgridlines())
+
     def test_plot_without_extension_returns_saved_png(self, tmp_path: Path):
         _make_sweep_csv(tmp_path / "sweep.csv")
         result = render_scientific_plot(

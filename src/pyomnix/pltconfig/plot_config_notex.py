@@ -5,43 +5,45 @@ This file is for normal matplotlib plots, no tex rendering.
 
 import matplotlib.pyplot as plt
 
+from . import static_style as style
+
 # mpl.use("pgf")
 plt.rcParams.update(
     {
         "text.usetex": False,
         "font.family": "serif",  # use serif/main font for text elements
-        "font.serif": "Times New Roman",  # use multiple fonts, take care of the search order
+        "font.serif": style.FONT,
         # Arial is widely used as a sans-serif font
         #'mathtext.rm': 'serif',
         #'mathtext.it': 'serif:italic',
         #'mathtext.bf': 'serif:bold',
-        "mathtext.fontset": "stix",  # 'cm' is the default font of LaTeX
+        "mathtext.fontset": style.MATH_FONT,
         # the following bold settings don't work in tex cases
         #'font.weight': 'bold',
         #'axes.labelweight': 'bold',
-        "font.size": 10.5,
+        "font.size": style.FONT_SIZE,
         "text.antialiased": True,
-        "figure.dpi": 300,
-        "savefig.dpi": 300,
+        "figure.dpi": style.PLOT_DPI,
+        "savefig.dpi": style.PLOT_DPI,
         "xtick.direction": "in",
         "ytick.direction": "in",
-        "xtick.labelsize": 10.5,
-        "ytick.labelsize": 10.5,
+        "xtick.labelsize": style.FONT_SIZE,
+        "ytick.labelsize": style.FONT_SIZE,
         "xtick.top": True,
         "xtick.bottom": True,
         "ytick.left": True,
         "ytick.right": True,
-        "xtick.major.size": 4,
-        "xtick.minor.size": 1.5,
-        "ytick.major.size": 4,
-        "ytick.minor.size": 1.5,
+        "xtick.major.size": style.MAJOR_LENGTH,
+        "xtick.minor.size": style.MINOR_LENGTH,
+        "ytick.major.size": style.MAJOR_LENGTH,
+        "ytick.minor.size": style.MINOR_LENGTH,
         "xtick.minor.visible": False,
         "ytick.minor.visible": False,
-        "xtick.major.width": 0.7,
-        "ytick.major.width": 0.7,
-        "xtick.minor.width": 0.5,
-        "ytick.minor.width": 0.5,
-        "axes.linewidth": 0.7,
+        "xtick.major.width": style.MAJOR_WIDTH,
+        "ytick.major.width": style.MAJOR_WIDTH,
+        "xtick.minor.width": style.MINOR_WIDTH,
+        "ytick.minor.width": style.MINOR_WIDTH,
+        "axes.linewidth": style.SPINE_WIDTH,
         #'axes.formatter.limits': -3, 4,
         "axes.spines.left": True,
         "axes.spines.right": True,
@@ -52,7 +54,7 @@ plt.rcParams.update(
 
 # define font dicts for modifiable legends' "prop" parameter
 # thus to allow different font settings for legends
-legend_font = {"family": "Times New Roman", "weight": "normal", "size": 8}
+legend_font = style.LEGEND_FONT.copy()
 # legend_font_tiny = {'family': 'Times New Roman', 'weight':'normal', 'size': 8}
 
 
